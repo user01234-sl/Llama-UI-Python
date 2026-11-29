@@ -29,7 +29,7 @@ except ImportError:
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
