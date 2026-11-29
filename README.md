@@ -1,8 +1,18 @@
-# Llama-UI 0.4.0
+# Llama-UI 0.4.4
 
 A Python package providing a Rich-powered terminal frontend for `llama.cpp`, designed with Termux on Android in mind.
 
 ## Install in Termux
+
+### PyPI
+
+> You can now install it via Python `pip`
+> Run:
+> ```bash
+> pip install llama-ui-termux
+> ```
+
+### Building from source 
 
 First make sure Python and pip are available:
 
@@ -92,4 +102,3 @@ For source builds, enter the directory containing the `llama-server` binary and 
 - Generation speed is approximate words/second, not tokenizer-accurate tokens/second.
 - GPU offload depends on your particular llama.cpp build and Android device.
 - The app starts/stops servers it launches itself. It does not automatically stop a server that was already running.
-- This is a local source install (`pip install .`), not yet a published package on PyPI. Publishing to PyPI would require a package account and release process.
