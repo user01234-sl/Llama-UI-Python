@@ -1,26 +1,24 @@
-# Llama-UI 0.4.4
+# Llama-UI 0.5.0
 
-A Python package providing a Rich-powered terminal frontend for `llama.cpp`, designed with Termux on Android in mind.
+A Python package providing a friendly Rich-powered terminal frontend for `llama.cpp`, designed with Termux on Android in mind.
 
 ## Install in Termux
 
 ### PyPI
 
-> You can now install it via Python `pip`
-> Run:
-> ```bash
-> pip install llama-ui-termux
-> ```
+```bash
+python -m pip install --upgrade llama-ui-termux
+```
 
-### Building from source 
+### Build from source
 
-First make sure Python and pip are available:
+Make sure Python and pip are available:
 
 ```bash
 pkg install python
 ```
 
-Extract this project ZIP, enter the extracted `Llama-UI-Python` directory, then install it:
+Extract this project ZIP, enter the project directory, and install it:
 
 ```bash
 python -m pip install .
@@ -38,15 +36,13 @@ You can also launch it as a Python module:
 python -m llama_ui
 ```
 
-No Bash launcher or shell installer is included. The `llama-ui` command is created by Python packaging.
+Llama-UI does not include or compile llama.cpp. You need a working `llama-server` installation.
 
 ## Requirements
 
 - Python 3.9 or newer
-- `rich` (installed automatically by pip from `pyproject.toml`)
+- `rich` (installed automatically by pip)
 - A working `llama.cpp` build that provides `llama-server`
-
-Llama-UI does not include or compile llama.cpp itself.
 
 ## First launch
 
@@ -55,24 +51,49 @@ The setup wizard asks which llama.cpp build you use:
 1. **Termux repository package** — uses `llama-server` from your `PATH`.
 2. **Compiled from source** — asks for the directory containing `llama-server` and the directories containing its shared libraries.
 
-It then asks for your GGUF model folder and startup flags. After selecting a model, you can set its system prompt and generation parameters. Both are saved separately for each GGUF model and loaded automatically when you switch models; models without custom values use the defaults.
+It also asks for your GGUF model folder. Select a model in **Models** before configuring its individual server and generation settings.
 
 ## Features
 
-- Rich menus, tables, panels and Markdown rendering.
+- Clearer terminal workspace with model/server status and a command help screen.
+- Live generation status with a spinner, elapsed time, and received-character count.
+- Separate **Thinking** and **Assistant** panels when the backend streams reasoning fields (`reasoning_content`, `reasoning`, or `thinking`) or explicit `<think>...</think>` sections.
 - Import/copy a local `.gguf` file.
 - Download a public Hugging Face GGUF using its repository ID and exact filename.
-- Configure llama-server startup flags, per-model system prompts, and per-model generation parameters (temperature, top_p, top_k and repeat_penalty).
+- Per-model system prompts and generation settings: temperature, `top_p`, `top_k`, and repeat penalty.
+- Per-model llama-server startup flags, host, port, and request timeout.
+- Model-aware server switching: when Llama-UI itself launched the previous model's server, starting a different model stops that child process before launching the new one.
 - Chat commands:
+  - `/help` — show chat commands.
   - `/edit` — edit the last user message and submit it again.
   - `/regen` — regenerate the answer to the last user message.
   - `/new` — start a fresh conversation.
   - `/save` — save the current conversation.
   - `/exit` — return to the main menu.
-- Ctrl+C interrupts a response while it is streaming.
-- History: view, load and delete saved conversations.
-- System prompt: view, edit and delete the selected model’s prompt.
-- Server controls: start, stop and inspect logs.
+- Ctrl+C interrupts a response; partial output is retained in the conversation.
+- Conversation history: view, load, and delete saved chats. Thinking sections are retained when present.
+- Server controls: start, stop, and inspect logs.
+
+## Model profiles and device settings
+
+Settings that affect how a particular model runs are saved in an individual profile keyed by that model's resolved GGUF file path:
+
+- Startup flags
+- Server host and port
+- Request timeout
+- Temperature, top-p, top-k, and repeat penalty
+- System prompt
+
+Switching to another GGUF loads that model's own values. A model without a saved profile starts with the defaults shown in Settings.
+
+The following remain device-wide because they describe the local installation or shared storage:
+
+- llama.cpp installation type
+- `llama-server` binary path
+- Source-build shared-library directories
+- GGUF model folder
+
+Existing configuration is migrated when possible. The previous model-specific generation settings and system prompts are carried forward, and the old global server flags/address/timeout are assigned to the model that was selected during upgrade. If no model was selected during migration, the old values are applied to the first model selected afterward.
 
 ## Startup flags
 
@@ -82,23 +103,29 @@ Enter `llama-server` flags only, for example:
 -c 4096 -t 4 -ngl 0
 ```
 
-Llama-UI adds the selected model (`-m`), host and port itself. Do not include those options in the flags field.
+Llama-UI adds the selected model (`-m`), host, and port. Do not include those options in the startup flags field.
 
-## Source build library paths
+## Thinking display notes
+
+The Thinking panel only appears when the selected model/server actually sends reasoning data in its streaming response or emits explicit `<think>` tags. Many models do not expose separate reasoning content; in that case Llama-UI still shows a live waiting/generation indicator, but cannot manufacture a thinking trace that the backend did not provide.
+
+## Source-build library paths
 
 For source builds, enter the directory containing the `llama-server` binary and the directories containing its shared libraries. The app sets `LD_LIBRARY_PATH` for the server process. Exact paths vary by build configuration.
 
 ## Configuration files
 
-- Configuration, per-model generation parameters, and per-model system prompts: `~/.config/llama-ui/config.json`
+- Device configuration and model profiles: `~/.config/llama-ui/config.json`
 - Chat history: `~/.config/llama-ui/chats/`
 - Server log: `~/.config/llama-ui/server.log`
 - Default model folder: `~/models`
 
+The configuration directory respects `XDG_CONFIG_HOME`.
+
 ## Important notes
 
-- Check GGUF file size before downloading; models may be several GB and use substantial mobile data.
-- Public Hugging Face files are supported; private/gated repositories are not.
+- GGUF downloads can be several GB. Check storage and mobile data before downloading.
+- Public Hugging Face files are supported; private/gated repositories are not supported by the built-in downloader.
 - Generation speed is approximate words/second, not tokenizer-accurate tokens/second.
-- GPU offload depends on your particular llama.cpp build and Android device.
-- The app starts/stops servers it launches itself. It does not automatically stop a server that was already running.
+- GPU offload depends on your llama.cpp build and Android device.
+- Llama-UI starts/stops server processes it launches itself. It does not automatically stop an external server that was already running.

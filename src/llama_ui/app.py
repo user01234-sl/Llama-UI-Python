@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Llama-UI 0.3 — Rich terminal interface for llama.cpp."""
+"""Llama-UI — friendly Rich terminal interface for llama.cpp."""
 from __future__ import annotations
 
 import json
@@ -29,13 +29,16 @@ except ImportError:
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.4.4"
+VERSION = "0.5.0"
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
 CHATS_DIR = CFG_DIR / "chats"
 LOG_FILE = CFG_DIR / "server.log"
 
+# Device-wide settings describe the llama.cpp installation and model storage.
+# Runtime and generation settings live in MODEL_PROFILE_DEFAULTS and are saved
+# independently for each selected GGUF model.
 DEFAULTS = {
     "setup_complete": False,
     "install_type": "termux-package",
@@ -52,42 +55,100 @@ DEFAULTS = {
     "top_k": 40,
     "repeat_penalty": 1.1,
     "timeout": 900,
+    # Legacy keys retained only so older config.json files can be migrated.
     "system_prompt": "",
 }
+
+MODEL_PROFILE_DEFAULTS: dict[str, object] = {
+    "startup_flags": "-c 4096 -t 4 -ngl 0",
+    "host": "127.0.0.1",
+    "port": 8080,
+    "timeout": 900,
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "top_k": 40,
+    "repeat_penalty": 1.1,
+    "system_prompt": "",
+}
+PROFILE_KEYS = tuple(MODEL_PROFILE_DEFAULTS)
 cfg: dict = {}
 server_proc: subprocess.Popen | None = None
+server_model_key: str | None = None
 chat: list[dict[str, str]] = []
 chat_title = "New chat"
 
 
 def load_config() -> None:
+    """Load device settings and migrate legacy settings into model profiles."""
     global cfg
     CFG_DIR.mkdir(parents=True, exist_ok=True)
-    cfg = DEFAULTS.copy()
+    saved: dict = {}
     try:
-        saved = json.loads(CFG_FILE.read_text(encoding="utf-8"))
-        if isinstance(saved, dict):
-            cfg.update(saved)
+        raw = json.loads(CFG_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            saved = raw
     except (OSError, ValueError):
         pass
 
-    # Migrate old global generation parameters to the currently selected
-    # model. Other models start with DEFAULTS and can be configured separately.
-    model_settings = cfg.get("model_settings")
-    if not isinstance(model_settings, dict):
-        model_settings = {}
-    cfg["model_settings"] = model_settings
-    selected = model_settings_key()
-    if selected and selected not in model_settings:
-        legacy_keys = ("temperature", "top_p", "top_k", "repeat_penalty")
-        model_settings[selected] = {
-            key: cfg.get(key, DEFAULTS[key]) for key in legacy_keys
-        }
-        save_config()
+    cfg = DEFAULTS.copy()
+    cfg.update(saved)
+    profiles = cfg.get("model_profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+    cfg["model_profiles"] = profiles
 
-    # A legacy global system prompt belongs only to the model selected during
-    # migration. If no model is selected yet, migrate it lazily on first use.
-    migrate_legacy_system_prompt()
+    # Migrate every existing per-model entry, not only the currently selected
+    # model. This preserves older model-specific values when the user switches
+    # models after upgrading.
+    legacy_generation = saved.get("model_settings", {})
+    legacy_prompts = saved.get("model_system_prompts", {})
+    if not isinstance(legacy_generation, dict):
+        legacy_generation = {}
+    if not isinstance(legacy_prompts, dict):
+        legacy_prompts = {}
+    for legacy_key in set(legacy_generation) | set(legacy_prompts):
+        if legacy_key in profiles:
+            continue
+        profile = dict(MODEL_PROFILE_DEFAULTS)
+        old_values = legacy_generation.get(legacy_key, {})
+        if isinstance(old_values, dict):
+            profile.update({k: v for k, v in old_values.items() if k in PROFILE_KEYS})
+        if legacy_key in legacy_prompts:
+            profile["system_prompt"] = legacy_prompts[legacy_key]
+        profiles[legacy_key] = profile
+
+    # Move the old global runtime settings to the model that was selected at
+    # upgrade time. If no model was selected, defer them until the first model
+    # is selected. Global generation/prompt values are migrated only when no
+    # older per-model equivalent exists.
+    if "model_profiles" not in saved:
+        selected = model_settings_key()
+        if selected:
+            profile = dict(profiles.get(selected, MODEL_PROFILE_DEFAULTS))
+            for key in ("startup_flags", "host", "port", "timeout"):
+                if key in saved:
+                    profile[key] = saved[key]
+            if selected not in legacy_generation:
+                for key in ("temperature", "top_p", "top_k", "repeat_penalty"):
+                    if key in saved:
+                        profile[key] = saved[key]
+            if selected not in legacy_prompts and saved.get("system_prompt"):
+                profile["system_prompt"] = saved["system_prompt"]
+            profiles[selected] = profile
+            save_config()
+        else:
+            pending = {}
+            for key in ("startup_flags", "host", "port", "timeout"):
+                if key in saved:
+                    pending[key] = saved[key]
+            if not legacy_generation:
+                for key in ("temperature", "top_p", "top_k", "repeat_penalty"):
+                    if key in saved:
+                        pending[key] = saved[key]
+            if saved.get("system_prompt"):
+                pending["system_prompt"] = saved["system_prompt"]
+            if pending:
+                cfg["_legacy_profile_pending"] = pending
 
     Path(cfg["model_dir"]).expanduser().mkdir(parents=True, exist_ok=True)
 
@@ -98,6 +159,48 @@ def save_config() -> None:
     temp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     temp.replace(CFG_FILE)
 
+
+def model_profile(create: bool = True) -> dict:
+    """Return the selected model's complete settings profile."""
+    key = model_settings_key()
+    if key is None:
+        return {}
+    profiles = cfg.setdefault("model_profiles", {})
+    if not isinstance(profiles, dict):
+        profiles = {}
+        cfg["model_profiles"] = profiles
+    profile = profiles.get(key)
+    if not isinstance(profile, dict):
+        if not create:
+            return {}
+        profile = dict(MODEL_PROFILE_DEFAULTS)
+        profiles[key] = profile
+
+    # Apply deferred global values once, to the first model selected after
+    # upgrading an older installation that had no model selected at migration.
+    pending = cfg.pop("_legacy_profile_pending", None)
+    if isinstance(pending, dict):
+        for name, value in pending.items():
+            if name not in PROFILE_KEYS:
+                continue
+            if name == "system_prompt" and profile.get("system_prompt"):
+                continue
+            profile[name] = value
+        save_config()
+
+    for name, default in MODEL_PROFILE_DEFAULTS.items():
+        profile.setdefault(name, default)
+    return profile
+
+
+def save_model_profile(values: dict) -> None:
+    key = model_settings_key()
+    if key is None:
+        raise ValueError("Select a GGUF model before editing model settings.")
+    profile = model_profile()
+    profile.update({k: v for k, v in values.items() if k in PROFILE_KEYS})
+    cfg.setdefault("model_profiles", {})[key] = profile
+    save_config()
 
 def pause(message: str = "Press Enter to continue") -> None:
     Prompt.ask(f"[dim]{message}[/dim]", default="")
@@ -187,11 +290,14 @@ def setup_wizard(force: bool = False) -> None:
     )).expanduser())
     Path(cfg["model_dir"]).mkdir(parents=True, exist_ok=True)
 
-    console.print("\n[bold]Startup flags[/bold]")
-    console.print("Enter llama-server flags only. Llama-UI adds the model, host and port.")
-    cfg["startup_flags"] = Prompt.ask(
-        "Flags", default=str(cfg.get("startup_flags", DEFAULTS["startup_flags"]))
-    )
+    console.print("\n[bold]Model settings[/bold]")
+    if selected_model():
+        runtime = model_runtime_settings()
+        console.print("Startup flags and server address are saved separately for each model.")
+        flags = Prompt.ask("Startup flags", default=str(runtime["startup_flags"]))
+        save_model_runtime_settings({"startup_flags": flags})
+    else:
+        console.print("[dim]Select a model first; startup flags and server address can then be configured per model in Settings.[/dim]")
     console.print("\n[bold]System prompt[/bold]")
     current_prompt = get_system_prompt()
     if selected_model():
@@ -236,69 +342,40 @@ def model_settings_key() -> str | None:
         return str(model.expanduser())
 
 
-def migrate_legacy_system_prompt() -> None:
-    legacy = str(cfg.get("system_prompt", "")).strip()
-    key = model_settings_key()
-    if not legacy or not key:
-        return
-    prompts = cfg.get("model_system_prompts")
-    if not isinstance(prompts, dict):
-        prompts = {}
-        cfg["model_system_prompts"] = prompts
-    if key not in prompts:
-        prompts[key] = legacy
-    cfg["system_prompt"] = ""
-    save_config()
-
-
 def get_system_prompt() -> str:
-    migrate_legacy_system_prompt()
-    key = model_settings_key()
-    prompts = cfg.get("model_system_prompts", {})
-    if not key or not isinstance(prompts, dict):
-        return ""
-    return str(prompts.get(key, ""))
+    profile = model_profile()
+    return str(profile.get("system_prompt", "")) if profile else ""
 
 
 def save_system_prompt(value: str) -> None:
-    key = model_settings_key()
-    if key is None:
-        raise ValueError("Select a GGUF model before editing its system prompt.")
-    prompts = cfg.setdefault("model_system_prompts", {})
-    if not isinstance(prompts, dict):
-        prompts = {}
-        cfg["model_system_prompts"] = prompts
-    prompts[key] = value
-    save_config()
+    save_model_profile({"system_prompt": value})
 
 
 def generation_settings() -> dict[str, float | int]:
     """Get generation parameters for the selected model."""
-    key = model_settings_key()
-    saved = cfg.get("model_settings", {})
-    per_model = saved.get(key, {}) if key and isinstance(saved, dict) else {}
-    if not isinstance(per_model, dict):
-        per_model = {}
+    profile = model_profile()
     return {
-        name: per_model.get(name, DEFAULTS[name])
+        name: profile.get(name, MODEL_PROFILE_DEFAULTS[name])
         for name in ("temperature", "top_p", "top_k", "repeat_penalty")
     }
 
 
 def save_generation_settings(values: dict) -> None:
     """Save generation parameters against the selected model only."""
-    key = model_settings_key()
-    if key is None:
-        raise ValueError("Select a GGUF model before editing generation parameters.")
-    all_settings = cfg.setdefault("model_settings", {})
-    if not isinstance(all_settings, dict):
-        all_settings = {}
-        cfg["model_settings"] = all_settings
-    current = generation_settings()
-    current.update(values)
-    all_settings[key] = current
-    save_config()
+    save_model_profile(values)
 
+
+def model_runtime_settings() -> dict:
+    """Return this model's server flags and API connection settings."""
+    profile = model_profile()
+    return {
+        key: profile.get(key, MODEL_PROFILE_DEFAULTS[key])
+        for key in ("startup_flags", "host", "port", "timeout")
+    }
+
+
+def save_model_runtime_settings(values: dict) -> None:
+    save_model_profile(values)
 
 def server_environment() -> dict[str, str]:
     env = os.environ.copy()
@@ -315,10 +392,16 @@ def binary_path() -> str:
 
 
 def endpoint(path: str) -> str:
-    return f"http://{cfg['host']}:{int(cfg['port'])}{path}"
+    runtime = model_runtime_settings() or MODEL_PROFILE_DEFAULTS
+    return f"http://{runtime['host']}:{int(runtime['port'])}{path}"
 
 
 def server_online() -> bool:
+    # Do not mistake a managed server for another selected model as this
+    # model's server, even when both profiles use the same host and port.
+    if (server_proc and server_proc.poll() is None and server_model_key
+            and server_model_key != model_settings_key()):
+        return False
     try:
         req = urllib.request.Request(endpoint("/health"))
         with urllib.request.urlopen(req, timeout=1.5) as response:
@@ -328,56 +411,114 @@ def server_online() -> bool:
 
 
 def start_server() -> str:
-    global server_proc
-    if server_online():
-        return "A server is already responding at the configured address."
+    global server_proc, server_model_key
     model = selected_model()
     if not model:
         return "Select or import a GGUF model first."
+    key = model_settings_key()
+
+    # A server launched for another model may occupy this profile's endpoint.
+    # Stop our previous child before launching the newly selected model.
+    if server_proc and server_proc.poll() is None:
+        if server_model_key == key and server_online():
+            return "This model's llama-server is already running."
+        stop_server()
+    if server_online():
+        return "A server is already responding at this model's configured address (it was not started by this session)."
+
     binary = binary_path()
     if cfg.get("install_type") == "termux-package" and shutil.which(binary) is None:
         return f"Cannot find '{binary}' on PATH. Check your llama.cpp package installation."
     if cfg.get("install_type") == "source" and not Path(binary).is_file():
         return f"Server binary not found: {binary}"
     try:
-        flags = shlex.split(str(cfg.get("startup_flags", "")))
-        cmd = [binary, *flags, "-m", str(model), "--host", str(cfg["host"]),
-               "--port", str(int(cfg["port"]))]
+        runtime = model_runtime_settings()
+        flags = shlex.split(str(runtime["startup_flags"]))
+        cmd = [binary, *flags, "-m", str(model), "--host", str(runtime["host"]),
+               "--port", str(int(runtime["port"]))]
         CFG_DIR.mkdir(parents=True, exist_ok=True)
         with LOG_FILE.open("ab") as log:
             server_proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 env=server_environment(), start_new_session=True,
             )
+        server_model_key = key
         time.sleep(1.0)
         if server_proc.poll() is not None:
             code = server_proc.returncode
             server_proc = None
+            server_model_key = None
             return f"llama-server exited with code {code}. Check {LOG_FILE}"
-        return f"Started llama-server (PID {server_proc.pid})."
+        return f"Started llama-server for {model.name} (PID {server_proc.pid})."
     except (OSError, ValueError) as exc:
+        server_proc = None
+        server_model_key = None
         return f"Could not start server: {exc}"
 
-
 def stop_server() -> str:
-    global server_proc
+    global server_proc, server_model_key
     if not server_proc or server_proc.poll() is not None:
         server_proc = None
+        server_model_key = None
         return "No server started by this Llama-UI session."
     try:
         os.killpg(server_proc.pid, signal.SIGTERM)
         server_proc.wait(timeout=6)
         server_proc = None
+        server_model_key = None
         return "Server stopped."
     except subprocess.TimeoutExpired:
         os.killpg(server_proc.pid, signal.SIGKILL)
         server_proc = None
+        server_model_key = None
         return "Server force-stopped."
     except OSError as exc:
+        server_model_key = None
         return f"Could not stop server: {exc}"
 
 
-def stream_completion(history: list[dict], on_chunk) -> None:
+class ThinkTagParser:
+    """Split visible <think>...</think> sections from ordinary response text."""
+    OPEN = "<think>"
+    CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.in_thinking = False
+
+    def feed(self, chunk: str, on_content, on_thinking) -> None:
+        self.buffer += chunk
+        while self.buffer:
+            marker = self.CLOSE if self.in_thinking else self.OPEN
+            index = self.buffer.find(marker)
+            if index >= 0:
+                piece = self.buffer[:index]
+                if piece:
+                    (on_thinking if self.in_thinking else on_content)(piece)
+                self.buffer = self.buffer[index + len(marker):]
+                self.in_thinking = not self.in_thinking
+                continue
+            # Keep a possible partial tag at the end of a network chunk.
+            keep = 0
+            for size in range(1, min(len(marker), len(self.buffer) + 1)):
+                if self.buffer.endswith(marker[:size]):
+                    keep = size
+            ready = self.buffer[:-keep] if keep else self.buffer
+            self.buffer = self.buffer[-keep:] if keep else ""
+            if ready:
+                (on_thinking if self.in_thinking else on_content)(ready)
+            break
+
+    def finish(self, on_content, on_thinking) -> None:
+        if self.buffer:
+            (on_thinking if self.in_thinking else on_content)(self.buffer)
+            self.buffer = ""
+
+
+def stream_completion(history: list[dict], on_content, on_thinking=None) -> None:
+    """Stream an OpenAI-compatible completion, separating reasoning when exposed."""
+    if on_thinking is None:
+        on_thinking = lambda _piece: None
     params = generation_settings()
     body = {
         "model": "local-model",
@@ -394,7 +535,8 @@ def stream_completion(history: list[dict], on_chunk) -> None:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=int(cfg["timeout"])) as response:
+    parser = ThinkTagParser()
+    with urllib.request.urlopen(req, timeout=int(model_runtime_settings()["timeout"])) as response:
         for raw in response:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -404,12 +546,23 @@ def stream_completion(history: list[dict], on_chunk) -> None:
                 break
             try:
                 obj = json.loads(data)
-                chunk = obj["choices"][0].get("delta", {}).get("content", "")
-                if chunk:
-                    on_chunk(chunk)
+                delta = obj["choices"][0].get("delta", {})
+                # llama.cpp and compatible servers use different names for
+                # separately streamed reasoning fields.
+                reasoning = (
+                    delta.get("reasoning_content")
+                    or delta.get("reasoning")
+                    or delta.get("thinking")
+                    or ""
+                )
+                if reasoning:
+                    on_thinking(str(reasoning))
+                content = delta.get("content", "")
+                if isinstance(content, str) and content:
+                    parser.feed(content, on_content, on_thinking)
             except (ValueError, KeyError, IndexError, TypeError):
                 continue
-
+    parser.finish(on_content, on_thinking)
 
 def render_markdown(content: str) -> None:
     try:
@@ -437,7 +590,11 @@ def load_chat(path: Path) -> None:
     if not isinstance(loaded, list):
         raise ValueError("Invalid chat format")
     chat = [
-        {"role": str(m["role"]), "content": str(m["content"])}
+        {
+            "role": str(m["role"]),
+            "content": str(m["content"]),
+            **({"thinking": str(m.get("thinking", ""))} if m.get("thinking") else {}),
+        }
         for m in loaded
         if isinstance(m, dict) and m.get("role") in ("user", "assistant")
         and "content" in m
@@ -460,7 +617,7 @@ def download_hf(repo: str, filename: str) -> str:
     )
     temp = dest.with_suffix(dest.suffix + ".part")
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.3"})
+        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.5.0"})
         with urllib.request.urlopen(request, timeout=90) as response, temp.open("wb") as out:
             total = int(response.headers.get("Content-Length", "0") or 0)
             done = 0
@@ -563,26 +720,56 @@ def models_menu() -> None:
 def chat_menu() -> None:
     global chat, chat_title
     while True:
-        heading("Chat")
+        heading("Chat workspace")
         model = selected_model()
-        status = "[green]ONLINE[/green]" if server_online() else "[red]OFFLINE[/red]"
-        console.print(f"Model: [bold]{model.name if model else 'not selected'}[/bold]  ·  Server: {status}\n")
+        runtime = model_runtime_settings() if model else {}
+        online = server_online() if model else False
+        status = "[green]ONLINE[/green]" if online else "[red]OFFLINE[/red]"
+        console.print(Panel(
+            f"[bold]Model:[/bold] {model.name if model else '[yellow]not selected[/yellow]'}\n"
+            f"[bold]Server:[/bold] {status}"
+            + (f"  [dim]({runtime['host']}:{runtime['port']})[/dim]" if model else ""),
+            title="Workspace status", border_style="cyan",
+        ))
+
         if chat:
             for item in chat:
                 if item["role"] == "user":
                     console.print(Panel(item["content"], title="You", border_style="cyan"))
                 else:
-                    console.print(Panel(Markdown(item["content"] or "*(generating)*"),
-                                       title="Llama", border_style="green"))
+                    thinking = item.get("thinking", "")
+                    if thinking:
+                        console.print(Panel(
+                            Markdown(thinking), title="Thinking", border_style="magenta"
+                        ))
+                    console.print(Panel(
+                        Markdown(item["content"] or "*(empty response)*"),
+                        title="Assistant", border_style="green",
+                    ))
         else:
-            console.print(Panel("Start by typing a message below.\n\n"
-                "Commands: /edit, /regen, /new, /save, /exit",
-                title="Conversation", border_style="dim"))
+            console.print(Panel(
+                "Welcome! Type a message to start chatting.\n\n"
+                "[bold]Commands[/bold]  /help  /edit  /regen  /new  /save  /exit\n"
+                "[dim]Generation progress and available thinking output appear while the model runs.[/dim]",
+                title="New conversation", border_style="dim",
+            ))
 
-        prompt = Prompt.ask("\n[bold cyan]You[/bold cyan] (or /command)")
+        prompt = Prompt.ask("\n[bold cyan]Message[/bold cyan] [dim](or /command)[/dim]")
         command = prompt.strip().lower()
         if command in ("/exit", "/quit", "/q"):
             return
+        if command in ("/help", "/commands"):
+            console.print(Panel(
+                "/edit  Edit and resend the last user message\n"
+                "/regen  Regenerate the last answer\n"
+                "/new  Start a new conversation\n"
+                "/save  Save this conversation\n"
+                "/exit  Return to the main menu\n"
+                "Ctrl+C  Interrupt generation",
+                title="Chat commands", border_style="cyan",
+            ))
+            pause()
+            continue
         if command in ("/new", "/clear"):
             if chat and Confirm.ask("Save this conversation first?", default=True):
                 console.print(f"Saved: {save_chat()}")
@@ -618,7 +805,7 @@ def chat_menu() -> None:
                 continue
             prompt = ""
         elif prompt.startswith("/"):
-            console.print("[yellow]Unknown command. Use /edit /regen /new /save /exit[/yellow]")
+            console.print("[yellow]Unknown command. Type /help to see available commands.[/yellow]")
             pause()
             continue
 
@@ -626,53 +813,84 @@ def chat_menu() -> None:
             chat.append({"role": "user", "content": prompt})
         if not chat or chat[-1]["role"] != "user":
             continue
+        if not model:
+            console.print("[yellow]Select a GGUF model first from Models.[/yellow]")
+            pause()
+            continue
         if not server_online():
             console.print("[red]Server is offline. Start it from the Server menu.[/red]")
             pause()
             continue
-        # Some llama.cpp chat templates only accept alternating user/assistant
-        # roles and reject a separate "system" message. Fold the saved system
-        # prompt into the first user message to preserve that role sequence.
+
         history = [
             {"role": item["role"], "content": item["content"]}
             for item in chat
         ]
         system_prompt = get_system_prompt().strip()
         if system_prompt:
-            first_user = next(
-                (item for item in history if item["role"] == "user"), None
-            )
+            first_user = next((item for item in history if item["role"] == "user"), None)
             if first_user is not None:
                 first_user["content"] = (
                     "System instructions (follow these throughout the conversation):\n"
-                    + system_prompt
-                    + "\n\nUser message:\n"
-                    + first_user["content"]
+                    + system_prompt + "\n\nUser message:\n" + first_user["content"]
                 )
+
         answer = ""
+        thinking = ""
         started = time.perf_counter()
-        console.print("\n[bold green]Llama[/bold green]")
+        chunks = 0
+        console.print()
         try:
-            def receive(piece: str) -> None:
-                nonlocal answer
-                answer += piece
-                console.print(piece, end="", markup=False, highlight=False)
-            stream_completion(history, receive)
+            with console.status("[cyan]Connecting to model…[/cyan]", spinner="dots") as live_status:
+                def receive_content(piece: str) -> None:
+                    nonlocal answer, chunks
+                    answer += piece
+                    chunks += 1
+                    elapsed = time.perf_counter() - started
+                    live_status.update(
+                        f"[green]Generating response[/green] · {len(answer):,} characters · {elapsed:.1f}s"
+                    )
+                    console.print(piece, end="", markup=False, highlight=False)
+
+                def receive_thinking(piece: str) -> None:
+                    nonlocal thinking
+                    thinking += piece
+                    elapsed = time.perf_counter() - started
+                    live_status.update(
+                        f"[magenta]Thinking[/magenta] · {len(thinking):,} characters · {elapsed:.1f}s"
+                    )
+
+                stream_completion(history, receive_content, receive_thinking)
+
+            console.print()
             elapsed = max(0.001, time.perf_counter() - started)
-            chat.append({"role": "assistant", "content": answer})
-            console.print(f"\n[dim]Completed in {elapsed:.1f}s · approximate {len(answer.split())/elapsed:.1f} words/sec[/dim]")
+            chat.append({"role": "assistant", "content": answer, **({"thinking": thinking} if thinking else {})})
+            if thinking:
+                console.print(Panel(Markdown(thinking), title="Thinking (from model output)", border_style="magenta"))
+            if not answer:
+                console.print(Panel("*(The model returned an empty response.)*", title="Assistant", border_style="green"))
+            console.print(
+                f"[dim]Completed in {elapsed:.1f}s · {len(answer):,} characters · "
+                f"approximately {len(answer.split()) / elapsed:.1f} words/sec[/dim]"
+            )
         except urllib.error.HTTPError as exc:
             detail = exc.read(1000).decode("utf-8", "replace")
-            chat.append({"role": "assistant", "content": f"HTTP {exc.code}: {detail}"})
-            console.print(f"\n[red]HTTP {exc.code}: {detail}[/red]")
+            error_text = f"HTTP {exc.code}: {detail}"
+            chat.append({"role": "assistant", "content": error_text, **({"thinking": thinking} if thinking else {})})
+            console.print(Panel(error_text, title="Server error", border_style="red"))
         except KeyboardInterrupt:
-            chat.append({"role": "assistant", "content": answer})
-            console.print("\n[yellow]Generation interrupted by Ctrl+C.[/yellow]")
+            if answer or thinking:
+                chat.append({"role": "assistant", "content": answer, **({"thinking": thinking} if thinking else {})})
+            console.print("[yellow]Generation interrupted. Partial output was kept in this conversation.[/yellow]")
+            if thinking:
+                console.print(Panel(Markdown(thinking), title="Thinking (partial)", border_style="magenta"))
+            if answer:
+                console.print(Panel(Markdown(answer), title="Assistant (partial)", border_style="yellow"))
         except Exception as exc:
-            chat.append({"role": "assistant", "content": f"Request error: {exc}"})
-            console.print(f"\n[red]Request error: {exc}[/red]")
+            error_text = f"Request error: {exc}"
+            chat.append({"role": "assistant", "content": error_text, **({"thinking": thinking} if thinking else {})})
+            console.print(Panel(error_text, title="Request error", border_style="red"))
         pause()
-
 
 def history_menu() -> None:
     CHATS_DIR.mkdir(parents=True, exist_ok=True)
@@ -699,10 +917,16 @@ def history_menu() -> None:
             if choice == "1":
                 heading(path.name)
                 for item in data.get("messages", []):
+                    if item.get("thinking"):
+                        console.print(Panel(
+                            Markdown(str(item.get("thinking", ""))),
+                            title="Thinking", border_style="magenta",
+                        ))
                     console.print(Panel(
                         Markdown(str(item.get("content", ""))) if item.get("role") == "assistant"
                         else str(item.get("content", "")),
-                        title=str(item.get("role", "message")).title(),
+                        title="Assistant" if item.get("role") == "assistant" else "You",
+                        border_style="green" if item.get("role") == "assistant" else "cyan",
                     ))
                 pause()
             elif choice == "2":
@@ -749,76 +973,103 @@ def system_prompt_menu() -> None:
 def settings_menu() -> None:
     while True:
         heading("Settings")
-        params = generation_settings()
         model = selected_model()
-        table = Table(box=box.SIMPLE)
+        profile = model_profile() if model else {}
+        table = Table(box=box.SIMPLE, title="Device-wide installation settings")
         table.add_column("Setting", style="cyan")
         table.add_column("Value")
-        for key in ("install_type", "server_binary", "binary_dir", "library_dirs",
-                    "startup_flags", "model_dir", "host", "port"):
+        for key in ("install_type", "server_binary", "binary_dir", "library_dirs", "model_dir"):
             table.add_row(key, str(cfg.get(key)))
         console.print(table)
         if model:
-            console.print(f"System prompt: {'[green]set[/green]' if get_system_prompt() else '[dim]not set[/dim]'} for {model.name}")
-            gen_table = Table(title=f"Generation parameters — {model.name}", box=box.SIMPLE)
-            gen_table.add_column("Parameter", style="cyan")
-            gen_table.add_column("Value")
-            for key, value in params.items():
-                gen_table.add_row(key, str(value))
-            console.print(gen_table)
+            console.print(f"\n[bold]Active model profile:[/bold] [cyan]{model.name}[/cyan]")
+            profile_table = Table(title="Settings saved for this model", box=box.SIMPLE)
+            profile_table.add_column("Setting", style="cyan")
+            profile_table.add_column("Value")
+            for key in PROFILE_KEYS:
+                value = profile.get(key, MODEL_PROFILE_DEFAULTS[key])
+                shown = str(value).replace("\n", " ")
+                if key == "system_prompt":
+                    shown = "(not set)" if not value else f"{len(str(value))} characters"
+                profile_table.add_row(key, shown)
+            console.print(profile_table)
         else:
-            console.print("[yellow]Select a GGUF model to view or edit its generation parameters.[/yellow]")
-        choice = menu("Settings", [
+            console.print("[yellow]Select a GGUF model to view or edit its individual settings.[/yellow]")
+
+        choices = [
             "Run installation setup again",
-            "Edit startup flags",
-            "Edit server address (host / port)",
+            "Edit model startup flags",
+            "Edit model server address (host / port)",
             "Edit generation parameters for selected model",
+            "Edit request timeout for selected model",
             "System prompt for selected model",
             "Back",
-        ])
+        ]
+        choice = menu("Settings", choices)
         if choice == "1":
             setup_wizard(force=True)
-        elif choice == "2":
-            console.print("Enter llama-server flags only; model, host and port are added separately.")
-            cfg["startup_flags"] = Prompt.ask("Startup flags", default=str(cfg["startup_flags"]))
-            save_config()
-        elif choice == "3":
-            cfg["host"] = Prompt.ask("Host", default=str(cfg["host"]))
-            try:
-                cfg["port"] = int(Prompt.ask("Port", default=str(cfg["port"])))
-                if not 1 <= cfg["port"] <= 65535:
-                    raise ValueError("Port must be 1–65535")
-                save_config()
-            except ValueError as exc:
-                console.print(f"[red]Invalid port: {exc}[/red]")
-                pause()
-        elif choice == "4":
+        elif choice in ("2", "3", "4", "5", "6"):
             if not model:
                 console.print("[yellow]Choose a model first in Models.[/yellow]")
                 pause()
                 continue
-            updated = {}
-            for key, typ in (("temperature", float), ("top_p", float),
-                             ("top_k", int), ("repeat_penalty", float)):
-                raw = Prompt.ask(key, default=str(params[key]))
+            runtime = model_runtime_settings()
+            if choice == "2":
+                console.print("Enter llama-server flags only. Llama-UI adds the model, host and port.")
+                flags = Prompt.ask("Startup flags", default=str(runtime["startup_flags"]))
+                save_model_runtime_settings({"startup_flags": flags})
+                console.print(f"[green]Startup flags saved for {model.name}.[/green]")
+                pause()
+            elif choice == "3":
+                host = Prompt.ask("Host", default=str(runtime["host"]))
                 try:
-                    updated[key] = typ(raw)
-                except ValueError:
-                    console.print(f"[yellow]Kept previous {key} value.[/yellow]")
-            save_generation_settings(updated)
-            console.print(f"[green]Generation parameters saved for {model.name}.[/green]")
-            pause()
-        elif choice == "5":
-            system_prompt_menu()
+                    port = int(Prompt.ask("Port", default=str(runtime["port"])))
+                    if not 1 <= port <= 65535:
+                        raise ValueError("Port must be between 1 and 65535")
+                    save_model_runtime_settings({"host": host, "port": port})
+                    console.print(f"[green]Server address saved for {model.name}.[/green]")
+                except ValueError as exc:
+                    console.print(f"[red]Invalid port: {exc}[/red]")
+                pause()
+            elif choice == "4":
+                params = generation_settings()
+                updated = {}
+                for key, typ in (("temperature", float), ("top_p", float),
+                                 ("top_k", int), ("repeat_penalty", float)):
+                    raw = Prompt.ask(key, default=str(params[key]))
+                    try:
+                        updated[key] = typ(raw)
+                    except ValueError:
+                        console.print(f"[yellow]Kept previous {key} value.[/yellow]")
+                save_generation_settings(updated)
+                console.print(f"[green]Generation parameters saved for {model.name}.[/green]")
+                pause()
+            elif choice == "5":
+                try:
+                    timeout = int(Prompt.ask("Request timeout in seconds", default=str(runtime["timeout"])))
+                    if timeout < 10:
+                        raise ValueError("Timeout must be at least 10 seconds")
+                    save_model_runtime_settings({"timeout": timeout})
+                    console.print(f"[green]Request timeout saved for {model.name}.[/green]")
+                except ValueError as exc:
+                    console.print(f"[red]Invalid timeout: {exc}[/red]")
+                pause()
+            else:
+                system_prompt_menu()
         else:
             return
-
 
 def server_menu() -> None:
     while True:
         heading("Server")
         console.print(f"Binary: [cyan]{binary_path()}[/cyan]")
-        console.print(f"Endpoint: {endpoint('/v1/chat/completions')}")
+        if selected_model():
+            runtime = model_runtime_settings()
+            console.print(f"Model: [bold]{selected_model().name}[/bold]")
+            console.print(f"Startup flags: {runtime['startup_flags']}")
+            console.print(f"Endpoint: {endpoint('/v1/chat/completions')}")
+        else:
+            console.print("[yellow]Select a model to see its server endpoint and runtime settings.[/yellow]")
         console.print(f"Status: {'[green]ONLINE[/green]' if server_online() else '[red]OFFLINE[/red]'}")
         choice = menu("Server controls", ["Start", "Stop", "Show recent log", "Back"])
         if choice == "1":
