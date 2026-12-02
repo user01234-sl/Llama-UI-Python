@@ -110,5 +110,42 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(alpha["startup_flags"], app.MODEL_PROFILE_DEFAULTS["startup_flags"])
 
 
+class AttachmentTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_text_attachment_is_added_to_message(self):
+        source = self.root / "notes.md"
+        source.write_text("# Notes\nHello", encoding="utf-8")
+        attachment = app.prepare_attachment(str(source))
+        history = app.build_api_history([
+            {"role": "user", "content": "Summarize this." , "attachment": attachment}
+        ])
+        self.assertEqual(history[0]["role"], "user")
+        self.assertIn("[Attached file: notes.md]", history[0]["content"])
+        self.assertIn("# Notes\nHello", history[0]["content"])
+
+    def test_jpeg_attachment_becomes_image_url_data_uri(self):
+        source = self.root / "photo.jpg"
+        source.write_bytes(b"fake-jpeg-data")
+        attachment = app.prepare_attachment(str(source))
+        history = app.build_api_history([
+            {"role": "user", "content": "Describe this.", "attachment": attachment}
+        ])
+        parts = history[0]["content"]
+        self.assertEqual(parts[0], {"type": "text", "text": "Describe this."})
+        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    def test_unsupported_attachment_is_rejected(self):
+        source = self.root / "data.pdf"
+        source.write_bytes(b"pdf")
+        with self.assertRaises(ValueError):
+            app.prepare_attachment(str(source))
+
+
 if __name__ == "__main__":
     unittest.main()

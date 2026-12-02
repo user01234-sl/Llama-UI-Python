@@ -1,4 +1,4 @@
-# Llama-UI 0.5.0
+# Llama-UI 0.7.1
 
 A Python package providing a friendly Rich-powered terminal frontend for `llama.cpp`, designed with Termux on Android in mind.
 
@@ -42,6 +42,7 @@ Llama-UI does not include or compile llama.cpp. You need a working `llama-server
 
 - Python 3.9 or newer
 - `rich` (installed automatically by pip)
+- `prompt-toolkit` (installed automatically by pip; provides editable input and arrow-key history)
 - A working `llama.cpp` build that provides `llama-server`
 
 ## First launch
@@ -55,20 +56,26 @@ It also asks for your GGUF model folder. Select a model in **Models** before con
 
 ## Features
 
-- Clearer terminal workspace with model/server status and a command help screen.
-- Live generation status with a spinner, elapsed time, and received-character count.
+- Rich dashboard with a compact model/server status header and readable conversation panels.
+- Reliable incremental response streaming without Rich Live/Status overwriting output on some Termux terminals.
+- Editable prompt input powered by `prompt-toolkit`: left/right cursor movement, Home/End, and up/down prompt history.
+- Persistent prompt history stored in `~/.config/llama-ui/input_history.txt`.
+- Generation time, character count, and approximate words/second shown after each response.
 - Separate **Thinking** and **Assistant** panels when the backend streams reasoning fields (`reasoning_content`, `reasoning`, or `thinking`) or explicit `<think>...</think>` sections.
 - Import/copy a local `.gguf` file.
 - Download a public Hugging Face GGUF using its repository ID and exact filename.
 - Per-model system prompts and generation settings: temperature, `top_p`, `top_k`, and repeat penalty.
 - Per-model llama-server startup flags, host, port, and request timeout.
 - Model-aware server switching: when Llama-UI itself launched the previous model's server, starting a different model stops that child process before launching the new one.
+- Single-file chat attachments: `.txt` and `.md` contents, plus `.jpg` and `.png` images for compatible vision models. Images require a multimodal model with vision support enabled in `llama-server`. Use `/attach` before sending a message and `/detach` to remove a pending attachment.
 - Chat commands:
   - `/help` — show chat commands.
   - `/edit` — edit the last user message and submit it again.
   - `/regen` — regenerate the answer to the last user message.
   - `/new` — start a fresh conversation.
   - `/save` — save the current conversation.
+  - `/attach` — attach one `.txt`, `.md`, `.jpg`, or `.png` file to the next message.
+  - `/detach` — remove the pending attachment.
   - `/exit` — return to the main menu.
 - Ctrl+C interrupts a response; partial output is retained in the conversation.
 - Conversation history: view, load, and delete saved chats. Thinking sections are retained when present.
@@ -107,7 +114,7 @@ Llama-UI adds the selected model (`-m`), host, and port. Do not include those op
 
 ## Thinking display notes
 
-The Thinking panel only appears when the selected model/server actually sends reasoning data in its streaming response or emits explicit `<think>` tags. Many models do not expose separate reasoning content; in that case Llama-UI still shows a live waiting/generation indicator, but cannot manufacture a thinking trace that the backend did not provide.
+The Thinking panel only appears when the selected model/server actually sends reasoning data in its streaming response or emits explicit `<think>` tags. Many models do not expose separate reasoning content; in that case Llama-UI displays the regular streamed answer without a separate thinking panel.
 
 ## Source-build library paths
 

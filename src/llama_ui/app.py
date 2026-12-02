@@ -2,7 +2,9 @@
 """Llama-UI — friendly Rich terminal interface for llama.cpp."""
 from __future__ import annotations
 
+import base64
 import json
+import html
 import os
 import shlex
 import shutil
@@ -24,17 +26,22 @@ try:
     from rich.table import Table
     from rich.text import Text
     from rich import box
-except ImportError:
-    print("Missing dependency: rich\nInstall it with: python -m pip install rich")
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.formatted_text import HTML
+except ImportError as exc:
+    missing = "prompt-toolkit" if "prompt_toolkit" in str(exc) else "rich"
+    print(f"Missing dependency: {missing}\nInstall it with: python -m pip install -e .")
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.5.0"
+VERSION = "0.7.0"
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
 CHATS_DIR = CFG_DIR / "chats"
 LOG_FILE = CFG_DIR / "server.log"
+INPUT_HISTORY_FILE = CFG_DIR / "input_history.txt"
 
 # Device-wide settings describe the llama.cpp installation and model storage.
 # Runtime and generation settings live in MODEL_PROFILE_DEFAULTS and are saved
@@ -515,6 +522,63 @@ class ThinkTagParser:
             self.buffer = ""
 
 
+TEXT_ATTACHMENT_EXTENSIONS = {".txt", ".md"}
+IMAGE_ATTACHMENT_MIME = {".jpg": "image/jpeg", ".png": "image/png"}
+
+
+def prepare_attachment(raw_path: str) -> dict:
+    """Validate and prepare one supported file for the next chat message."""
+    cleaned = raw_path.strip().strip('"').strip("'")
+    path = Path(cleaned).expanduser()
+    if not path.is_file():
+        raise ValueError("File not found or is not a regular file.")
+    path = path.resolve()
+    suffix = path.suffix.lower()
+    if suffix in TEXT_ATTACHMENT_EXTENSIONS:
+        try:
+            content = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Text attachments must be UTF-8 encoded.") from exc
+        return {"name": path.name, "path": str(path), "kind": "text", "text": content}
+    if suffix in IMAGE_ATTACHMENT_MIME:
+        return {"name": path.name, "path": str(path), "kind": "image"}
+    raise ValueError("Supported formats: .txt, .md, .jpg, .png")
+
+
+def attachment_image_data_url(attachment: dict) -> str:
+    """Read an image attachment and return an OpenAI-compatible data URL."""
+    path = Path(attachment["path"]).expanduser()
+    mime = IMAGE_ATTACHMENT_MIME.get(path.suffix.lower())
+    if not mime or not path.is_file():
+        raise ValueError(f"Attached image is unavailable: {path}")
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def build_api_history(messages: list[dict]) -> list[dict]:
+    """Convert stored chat messages to llama-server chat-completion messages."""
+    result = []
+    for item in messages:
+        role = item["role"]
+        content = item["content"]
+        attachment = item.get("attachment") if role == "user" else None
+        if attachment and attachment.get("kind") == "text":
+            content = (
+                f"{content}\n\n[Attached file: {attachment.get('name', 'file')}]\n"
+                f"{attachment.get('text', '')}"
+            )
+        elif attachment and attachment.get("kind") == "image":
+            content = [
+                {"type": "text", "text": content},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": attachment_image_data_url(attachment)},
+                },
+            ]
+        result.append({"role": role, "content": content})
+    return result
+
+
 def stream_completion(history: list[dict], on_content, on_thinking=None) -> None:
     """Stream an OpenAI-compatible completion, separating reasoning when exposed."""
     if on_thinking is None:
@@ -594,6 +658,7 @@ def load_chat(path: Path) -> None:
             "role": str(m["role"]),
             "content": str(m["content"]),
             **({"thinking": str(m.get("thinking", ""))} if m.get("thinking") else {}),
+            **({"attachment": m["attachment"]} if isinstance(m.get("attachment"), dict) else {}),
         }
         for m in loaded
         if isinstance(m, dict) and m.get("role") in ("user", "assistant")
@@ -617,7 +682,7 @@ def download_hf(repo: str, filename: str) -> str:
     )
     temp = dest.with_suffix(dest.suffix + ".part")
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.5.0"})
+        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.7.0"})
         with urllib.request.urlopen(request, timeout=90) as response, temp.open("wb") as out:
             total = int(response.headers.get("Content-Length", "0") or 0)
             done = 0
@@ -717,44 +782,88 @@ def models_menu() -> None:
             return
 
 
+def _chat_input(session: PromptSession, pending_attachment: dict | None) -> str:
+    """Read one message with editable input and persistent arrow-key history."""
+    attachment_hint = (
+        f"  · attached: {pending_attachment['name']}  (/detach to remove)"
+        if pending_attachment else ""
+    )
+    # HTML uses XML parsing: boolean attributes must have explicit values.
+    # Escape filenames because they are user-controlled and may contain &, < or >.
+    safe_attachment_hint = html.escape(attachment_hint)
+    toolbar = HTML(
+        "<style fg='#888888'>↑/↓ history  ←/→ edit  Ctrl+C interrupt</style>"
+        + (f"<style fg='#00d7d7'>{safe_attachment_hint}</style>" if safe_attachment_hint else "")
+    )
+    return session.prompt(
+        HTML("\n<style fg='#00d7d7' bold='true'>Message</style> "
+             "<style fg='#888888'>(or /command)</style> "),
+        bottom_toolbar=toolbar,
+    )
+
+
+def _render_chat_message(item: dict) -> None:
+    """Render one stored message as a readable Rich conversation panel."""
+    if item["role"] == "user":
+        display = item["content"]
+        attachment = item.get("attachment")
+        if attachment:
+            display += f"\n\n[dim]Attachment: {attachment.get('name', 'file')}[/dim]"
+        console.print(Panel(display, title="You", border_style="bright_cyan"))
+        return
+    thinking = item.get("thinking", "")
+    if thinking:
+        console.print(Panel(Markdown(thinking), title="Thinking", border_style="magenta"))
+    console.print(Panel(
+        Markdown(item["content"] or "*(empty response)*"),
+        title="Assistant", border_style="bright_green",
+    ))
+
+
 def chat_menu() -> None:
     global chat, chat_title
-    while True:
-        heading("Chat workspace")
-        model = selected_model()
-        runtime = model_runtime_settings() if model else {}
-        online = server_online() if model else False
-        status = "[green]ONLINE[/green]" if online else "[red]OFFLINE[/red]"
+    pending_attachment: dict | None = None
+    heading("Local AI workspace")
+    model = selected_model()
+    runtime = model_runtime_settings() if model else {}
+    online = server_online() if model else False
+    status = "[bold green]● ONLINE[/bold green]" if online else "[bold red]● OFFLINE[/bold red]"
+
+    dashboard = Table.grid(expand=True)
+    dashboard.add_column(ratio=1)
+    dashboard.add_column(justify="right")
+    dashboard.add_row(
+        f"[bold]Model[/bold]  {model.name if model else '[yellow]not selected[/yellow]'}",
+        f"[bold]Server[/bold]  {status}",
+    )
+    if model:
+        dashboard.add_row(
+            f"[dim]{runtime['host']}:{runtime['port']}[/dim]",
+            f"[dim]llama.cpp · OpenAI-compatible API[/dim]",
+        )
+    console.print(Panel(dashboard, title="[bold bright_cyan]WORKSPACE[/bold bright_cyan]",
+                        border_style="bright_cyan", padding=(0, 1)))
+
+    if chat:
+        for item in chat:
+            _render_chat_message(item)
+    else:
         console.print(Panel(
-            f"[bold]Model:[/bold] {model.name if model else '[yellow]not selected[/yellow]'}\n"
-            f"[bold]Server:[/bold] {status}"
-            + (f"  [dim]({runtime['host']}:{runtime['port']})[/dim]" if model else ""),
-            title="Workspace status", border_style="cyan",
+            "Welcome to Llama-UI. Your local conversation starts here.\n\n"
+            "[bold]Quick commands[/bold]  /help  /attach  /new  /save  /exit\n"
+            "[dim]Tip: use ↑/↓ to recall prompts and ←/→ to edit the current line.[/dim]",
+            title="[bold]NEW CONVERSATION[/bold]", border_style="dim",
         ))
 
-        if chat:
-            for item in chat:
-                if item["role"] == "user":
-                    console.print(Panel(item["content"], title="You", border_style="cyan"))
-                else:
-                    thinking = item.get("thinking", "")
-                    if thinking:
-                        console.print(Panel(
-                            Markdown(thinking), title="Thinking", border_style="magenta"
-                        ))
-                    console.print(Panel(
-                        Markdown(item["content"] or "*(empty response)*"),
-                        title="Assistant", border_style="green",
-                    ))
-        else:
-            console.print(Panel(
-                "Welcome! Type a message to start chatting.\n\n"
-                "[bold]Commands[/bold]  /help  /edit  /regen  /new  /save  /exit\n"
-                "[dim]Generation progress and available thinking output appear while the model runs.[/dim]",
-                title="New conversation", border_style="dim",
-            ))
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    session = PromptSession(history=FileHistory(str(INPUT_HISTORY_FILE)))
 
-        prompt = Prompt.ask("\n[bold cyan]Message[/bold cyan] [dim](or /command)[/dim]")
+    while True:
+        try:
+            prompt = _chat_input(session, pending_attachment)
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Leaving chat workspace.[/dim]")
+            return
         command = prompt.strip().lower()
         if command in ("/exit", "/quit", "/q"):
             return
@@ -764,36 +873,55 @@ def chat_menu() -> None:
                 "/regen  Regenerate the last answer\n"
                 "/new  Start a new conversation\n"
                 "/save  Save this conversation\n"
-                "/exit  Return to the main menu\n"
-                "Ctrl+C  Interrupt generation",
-                title="Chat commands", border_style="cyan",
+                "/attach  Attach one .txt, .md, .jpg, or .png file\n"
+                "/detach  Remove the pending attachment\n"
+                "/exit  Return to the main menu\n\n"
+                "[dim]↑/↓ prompt history · ←/→ cursor · Home/End line navigation[/dim]",
+                title="Keyboard & commands", border_style="bright_cyan",
             ))
-            pause()
+            continue
+        if command == "/attach":
+            raw_path = Prompt.ask("File path")
+            try:
+                pending_attachment = prepare_attachment(raw_path)
+                console.print(f"[green]Attached:[/green] {pending_attachment['name']}")
+            except (OSError, ValueError) as exc:
+                console.print(f"[red]Attachment failed: {exc}[/red]")
+            continue
+        if command in ("/detach", "/cancelattach"):
+            if pending_attachment:
+                console.print(f"[yellow]Removed attachment: {pending_attachment['name']}[/yellow]")
+                pending_attachment = None
+            else:
+                console.print("[dim]No pending attachment.[/dim]")
             continue
         if command in ("/new", "/clear"):
             if chat and Confirm.ask("Save this conversation first?", default=True):
                 console.print(f"Saved: {save_chat()}")
             chat = []
+            pending_attachment = None
             chat_title = Prompt.ask("New chat title", default="New chat")
+            console.print(Panel("New conversation ready.", border_style="dim"))
             continue
         if command == "/save":
             try:
                 console.print(f"[green]Saved:[/green] {save_chat()}")
             except OSError as exc:
                 console.print(f"[red]Save failed: {exc}[/red]")
-            pause()
             continue
         if command == "/edit":
             index = next((i for i in range(len(chat)-1, -1, -1)
                           if chat[i]["role"] == "user"), None)
             if index is None:
                 console.print("[yellow]There is no user message to edit.[/yellow]")
-                pause()
                 continue
             old = chat[index]["content"]
+            old_attachment = chat[index].get("attachment")
             edited = Prompt.ask("Edit your last message", default=old)
             if not edited.strip():
                 continue
+            if pending_attachment is None and old_attachment:
+                pending_attachment = old_attachment
             del chat[index:]
             prompt = edited
         elif command == "/regen":
@@ -801,96 +929,106 @@ def chat_menu() -> None:
                 chat.pop()
             if not chat or chat[-1]["role"] != "user":
                 console.print("[yellow]No previous prompt to regenerate.[/yellow]")
-                pause()
                 continue
             prompt = ""
         elif prompt.startswith("/"):
             console.print("[yellow]Unknown command. Type /help to see available commands.[/yellow]")
-            pause()
             continue
 
         if prompt.strip():
-            chat.append({"role": "user", "content": prompt})
+            user_message = {"role": "user", "content": prompt}
+            if pending_attachment:
+                user_message["attachment"] = pending_attachment
+                pending_attachment = None
+            chat.append(user_message)
+            _render_chat_message(user_message)
+        elif command == "/regen":
+            console.print("[dim]Regenerating the previous response…[/dim]")
         if not chat or chat[-1]["role"] != "user":
             continue
         if not model:
             console.print("[yellow]Select a GGUF model first from Models.[/yellow]")
-            pause()
             continue
         if not server_online():
             console.print("[red]Server is offline. Start it from the Server menu.[/red]")
-            pause()
             continue
 
-        history = [
-            {"role": item["role"], "content": item["content"]}
-            for item in chat
-        ]
+        try:
+            history = build_api_history(chat)
+        except (OSError, ValueError, KeyError) as exc:
+            console.print(f"[red]Could not prepare attachment: {exc}[/red]")
+            continue
         system_prompt = get_system_prompt().strip()
         if system_prompt:
             first_user = next((item for item in history if item["role"] == "user"), None)
             if first_user is not None:
-                first_user["content"] = (
+                prefix = (
                     "System instructions (follow these throughout the conversation):\n"
-                    + system_prompt + "\n\nUser message:\n" + first_user["content"]
+                    + system_prompt + "\n\nUser message:\n"
                 )
+                if isinstance(first_user["content"], list):
+                    text_part = next(
+                        (part for part in first_user["content"] if part.get("type") == "text"),
+                        None,
+                    )
+                    if text_part is not None:
+                        text_part["text"] = prefix + text_part["text"]
+                else:
+                    first_user["content"] = prefix + first_user["content"]
 
         answer = ""
         thinking = ""
         started = time.perf_counter()
-        chunks = 0
-        console.print()
+        console.print("[bold bright_green]ASSISTANT[/bold bright_green]")
         try:
-            with console.status("[cyan]Connecting to model…[/cyan]", spinner="dots") as live_status:
-                def receive_content(piece: str) -> None:
-                    nonlocal answer, chunks
-                    answer += piece
-                    chunks += 1
-                    elapsed = time.perf_counter() - started
-                    live_status.update(
-                        f"[green]Generating response[/green] · {len(answer):,} characters · {elapsed:.1f}s"
-                    )
-                    console.print(piece, end="", markup=False, highlight=False)
+            # Do not print through Rich Live/Status while streaming. On some
+            # Termux terminals that causes streamed text to be overwritten.
+            # Plain incremental writes keep every token in scrollback reliably.
+            def receive_content(piece: str) -> None:
+                nonlocal answer
+                answer += piece
+                console.print(piece, end="", markup=False, highlight=False, soft_wrap=True)
 
-                def receive_thinking(piece: str) -> None:
-                    nonlocal thinking
-                    thinking += piece
-                    elapsed = time.perf_counter() - started
-                    live_status.update(
-                        f"[magenta]Thinking[/magenta] · {len(thinking):,} characters · {elapsed:.1f}s"
-                    )
+            def receive_thinking(piece: str) -> None:
+                nonlocal thinking
+                thinking += piece
 
-                stream_completion(history, receive_content, receive_thinking)
-
+            stream_completion(history, receive_content, receive_thinking)
             console.print()
             elapsed = max(0.001, time.perf_counter() - started)
-            chat.append({"role": "assistant", "content": answer, **({"thinking": thinking} if thinking else {})})
+            chat.append({"role": "assistant", "content": answer,
+                         **({"thinking": thinking} if thinking else {})})
             if thinking:
-                console.print(Panel(Markdown(thinking), title="Thinking (from model output)", border_style="magenta"))
+                console.print(Panel(Markdown(thinking), title="Thinking", border_style="magenta"))
             if not answer:
-                console.print(Panel("*(The model returned an empty response.)*", title="Assistant", border_style="green"))
-            console.print(
-                f"[dim]Completed in {elapsed:.1f}s · {len(answer):,} characters · "
-                f"approximately {len(answer.split()) / elapsed:.1f} words/sec[/dim]"
-            )
+                console.print(Panel("*(The model returned an empty response.)*",
+                                    title="Assistant", border_style="bright_green"))
+            stats = Table.grid(padding=(0, 1))
+            stats.add_row("[dim]Time[/dim]", f"[cyan]{elapsed:.1f}s[/cyan]",
+                          "[dim]Characters[/dim]", f"[cyan]{len(answer):,}[/cyan]",
+                          "[dim]Speed[/dim]", f"[cyan]{len(answer.split()) / elapsed:.1f} words/s[/cyan]")
+            console.print(Panel(stats, border_style="dim", padding=(0, 1)))
         except urllib.error.HTTPError as exc:
             detail = exc.read(1000).decode("utf-8", "replace")
             error_text = f"HTTP {exc.code}: {detail}"
-            chat.append({"role": "assistant", "content": error_text, **({"thinking": thinking} if thinking else {})})
+            chat.append({"role": "assistant", "content": error_text,
+                         **({"thinking": thinking} if thinking else {})})
             console.print(Panel(error_text, title="Server error", border_style="red"))
         except KeyboardInterrupt:
             if answer or thinking:
-                chat.append({"role": "assistant", "content": answer, **({"thinking": thinking} if thinking else {})})
-            console.print("[yellow]Generation interrupted. Partial output was kept in this conversation.[/yellow]")
+                chat.append({"role": "assistant", "content": answer,
+                             **({"thinking": thinking} if thinking else {})})
+            console.print("[yellow]Generation interrupted. Partial output was kept.[/yellow]")
             if thinking:
                 console.print(Panel(Markdown(thinking), title="Thinking (partial)", border_style="magenta"))
             if answer:
                 console.print(Panel(Markdown(answer), title="Assistant (partial)", border_style="yellow"))
         except Exception as exc:
             error_text = f"Request error: {exc}"
-            chat.append({"role": "assistant", "content": error_text, **({"thinking": thinking} if thinking else {})})
+            chat.append({"role": "assistant", "content": error_text,
+                         **({"thinking": thinking} if thinking else {})})
             console.print(Panel(error_text, title="Request error", border_style="red"))
-        pause()
+
 
 def history_menu() -> None:
     CHATS_DIR.mkdir(parents=True, exist_ok=True)
