@@ -25,17 +25,23 @@ try:
     from rich.prompt import Prompt, Confirm
     from rich.table import Table
     from rich.text import Text
+    from rich.live import Live
     from rich import box
     from prompt_toolkit import PromptSession
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import Layout, HSplit
+    from prompt_toolkit.styles import Style
+    from prompt_toolkit.widgets import RadioList, Label
 except ImportError as exc:
     missing = "prompt-toolkit" if "prompt_toolkit" in str(exc) else "rich"
     print(f"Missing dependency: {missing}\nInstall it with: python -m pip install -e .")
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.7.0"
+VERSION = "0.7.2"
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
@@ -222,15 +228,68 @@ def heading(subtitle: str = "") -> None:
     ))
 
 
+def _run_keyboard_menu(title: str, choices: list[str]) -> str:
+    """Run a number-free arrow-key menu and return the selected item index."""
+    values = [(str(index), label) for index, label in enumerate(choices, 1)]
+    radio = RadioList(values, default=values[0][0], show_numbers=False,
+                      select_on_focus=True, open_character="", close_character="",
+                      select_character="›", show_cursor=False, show_scrollbar=False)
+    bindings = KeyBindings()
+
+    @bindings.add("enter", eager=True)
+    def accept(event):
+        event.app.exit(result=radio.current_value)
+
+    @bindings.add("escape", eager=True)
+    @bindings.add("c-c", eager=True)
+    def cancel(event):
+        event.app.exit(result="0")
+
+    layout = Layout(HSplit([
+        Label(f"{title}  ·  Use ↑/↓ and press Enter"),
+        radio,
+        Label("↑/↓ Navigate    Enter Select    Esc Back"),
+    ]), focused_element=radio)
+    application = Application(
+        layout=layout,
+        key_bindings=bindings,
+        style=Style.from_dict({
+            "radio-list": "",
+            "radio": "",
+            "radio-selected": "bold fg:ansicyan",
+            "radio-checked": "bold fg:ansigreen",
+        }),
+        mouse_support=True,
+        full_screen=False,
+    )
+    return str(application.run() or "0")
+
+
 def menu(title: str, choices: list[str]) -> str:
-    table = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
-    table.add_column("Key", style="bold cyan", width=5)
-    table.add_column("Action")
-    for i, choice in enumerate(choices, 1):
-        table.add_row(str(i), choice)
-    console.print(Panel(table, title=title, border_style="cyan"))
-    valid = [str(i) for i in range(1, len(choices) + 1)]
-    return Prompt.ask("Choose", choices=valid)
+    """Select a menu item with arrows and Enter; no numeric menu prompts."""
+    if not choices:
+        return "0"
+    console.print(Panel.fit(f"[bold]{title}[/bold]", border_style="cyan"))
+    try:
+        return _run_keyboard_menu(title, choices)
+    except KeyboardInterrupt:
+        return "0"
+
+
+def ask_validated(prompt: str, default: object, converter, validator=None, hint: str = ""):
+    """Prompt until a value is valid; blank input keeps the displayed default."""
+    while True:
+        suffix = f" ({hint})" if hint else ""
+        raw = Prompt.ask(f"{prompt}{suffix}", default=str(default)).strip()
+        if not raw:
+            raw = str(default)
+        try:
+            value = converter(raw)
+            if validator is not None and not validator(value):
+                raise ValueError(hint or "Value is outside the allowed range")
+            return value
+        except (TypeError, ValueError) as exc:
+            console.print(f"[red]Invalid value:[/red] {exc}. Try again, or press Enter to keep the default.")
 
 
 def find_source_binary(directory: Path) -> Path | None:
@@ -682,7 +741,7 @@ def download_hf(repo: str, filename: str) -> str:
     )
     temp = dest.with_suffix(dest.suffix + ".part")
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.7.0"})
+        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.7.2"})
         with urllib.request.urlopen(request, timeout=90) as response, temp.open("wb") as out:
             total = int(response.headers.get("Content-Length", "0") or 0)
             done = 0
@@ -714,21 +773,18 @@ def choose_model() -> None:
     if not files:
         console.print("[yellow]No GGUF files found in the model folder.[/yellow]")
         return
-    table = Table(title="Available GGUF models")
-    table.add_column("#", style="cyan", justify="right")
-    table.add_column("Model")
-    table.add_column("Size", justify="right")
-    for i, path in enumerate(files, 1):
-        mark = " [green]✓[/green]" if selected_model() == path else ""
-        table.add_row(str(i), path.name + mark, f"{path.stat().st_size / 1024**3:.2f} GB")
-    console.print(table)
-    choice = Prompt.ask("Model number", default="1")
-    try:
-        cfg["model"] = str(files[int(choice) - 1])
-        save_config()
-        console.print(f"[green]Selected {files[int(choice)-1].name}[/green]")
-    except (ValueError, IndexError):
-        console.print("[red]Invalid model number.[/red]")
+    options = []
+    for path in files:
+        marker = "  ✓ current" if selected_model() == path else ""
+        size = path.stat().st_size / 1024**3
+        options.append(f"{path.name}{marker}  ·  {size:.2f} GB")
+    selected = menu("Choose a GGUF model", options)
+    if selected == "0":
+        return
+    path = files[int(selected) - 1]
+    cfg["model"] = str(path)
+    save_config()
+    console.print(f"[green]Selected {path.name}[/green]")
 
 
 def models_menu() -> None:
@@ -981,20 +1037,31 @@ def chat_menu() -> None:
         started = time.perf_counter()
         console.print("[bold bright_green]ASSISTANT[/bold bright_green]")
         try:
-            # Do not print through Rich Live/Status while streaming. On some
-            # Termux terminals that causes streamed text to be overwritten.
-            # Plain incremental writes keep every token in scrollback reliably.
+            # Re-render the accumulated Markdown at a modest refresh rate.
+            # This keeps formatting live without redrawing for every tiny token.
+            live = Live(Markdown("_Waiting for response…_"), console=console,
+                        refresh_per_second=8, transient=False,
+                        redirect_stdout=False, redirect_stderr=False)
+            live.start()
+            last_render = time.monotonic()
+
             def receive_content(piece: str) -> None:
-                nonlocal answer
+                nonlocal answer, last_render
                 answer += piece
-                console.print(piece, end="", markup=False, highlight=False, soft_wrap=True)
+                now = time.monotonic()
+                if now - last_render >= 0.12 or len(piece) >= 24:
+                    live.update(Markdown(answer or "_Generating…_"), refresh=True)
+                    last_render = now
 
             def receive_thinking(piece: str) -> None:
                 nonlocal thinking
                 thinking += piece
 
-            stream_completion(history, receive_content, receive_thinking)
-            console.print()
+            try:
+                stream_completion(history, receive_content, receive_thinking)
+            finally:
+                live.update(Markdown(answer or "*(empty response)*"), refresh=True)
+                live.stop()
             elapsed = max(0.001, time.perf_counter() - started)
             chat.append({"role": "assistant", "content": answer,
                          **({"thinking": thinking} if thinking else {})})
@@ -1009,12 +1076,18 @@ def chat_menu() -> None:
                           "[dim]Speed[/dim]", f"[cyan]{len(answer.split()) / elapsed:.1f} words/s[/cyan]")
             console.print(Panel(stats, border_style="dim", padding=(0, 1)))
         except urllib.error.HTTPError as exc:
+            if "live" in locals() and live.is_started:
+                live.update(Markdown(answer or "*(empty response)*"), refresh=True)
+                live.stop()
             detail = exc.read(1000).decode("utf-8", "replace")
             error_text = f"HTTP {exc.code}: {detail}"
             chat.append({"role": "assistant", "content": error_text,
                          **({"thinking": thinking} if thinking else {})})
             console.print(Panel(error_text, title="Server error", border_style="red"))
         except KeyboardInterrupt:
+            if "live" in locals() and live.is_started:
+                live.update(Markdown(answer or "*(empty response)*"), refresh=True)
+                live.stop()
             if answer or thinking:
                 chat.append({"role": "assistant", "content": answer,
                              **({"thinking": thinking} if thinking else {})})
@@ -1024,6 +1097,9 @@ def chat_menu() -> None:
             if answer:
                 console.print(Panel(Markdown(answer), title="Assistant (partial)", border_style="yellow"))
         except Exception as exc:
+            if "live" in locals() and live.is_started:
+                live.update(Markdown(answer or "*(empty response)*"), refresh=True)
+                live.stop()
             error_text = f"Request error: {exc}"
             chat.append({"role": "assistant", "content": error_text,
                          **({"thinking": thinking} if thinking else {})})
@@ -1039,20 +1115,16 @@ def history_menu() -> None:
             console.print("[dim]No saved chats yet.[/dim]")
             pause()
             return
-        table = Table(box=box.SIMPLE)
-        table.add_column("#", style="cyan")
-        table.add_column("Saved chat")
-        for i, path in enumerate(files, 1):
-            table.add_row(str(i), path.name)
-        console.print(table)
-        choice = menu("History", ["View a chat", "Load a chat into Chat", "Delete a chat", "Back"])
-        if choice == "4":
+        action = menu("History", ["View a chat", "Load a chat into Chat", "Delete a chat", "Back"])
+        if action in ("0", "4"):
             return
-        number = Prompt.ask("Chat number")
+        selected_chat = menu("Select a saved chat", [path.name for path in files])
+        if selected_chat == "0":
+            continue
         try:
-            path = files[int(number) - 1]
+            path = files[int(selected_chat) - 1]
             data = json.loads(path.read_text(encoding="utf-8"))
-            if choice == "1":
+            if action == "1":
                 heading(path.name)
                 for item in data.get("messages", []):
                     if item.get("thinking"):
@@ -1067,11 +1139,11 @@ def history_menu() -> None:
                         border_style="green" if item.get("role") == "assistant" else "cyan",
                     ))
                 pause()
-            elif choice == "2":
+            elif action == "2":
                 load_chat(path)
                 console.print("[green]Chat loaded. Open Chat to continue.[/green]")
                 pause()
-            elif choice == "3":
+            elif action == "3":
                 if Confirm.ask(f"Delete {path.name}?", default=False):
                     path.unlink()
                     console.print("[green]Deleted.[/green]")
@@ -1161,9 +1233,9 @@ def settings_menu() -> None:
             elif choice == "3":
                 host = Prompt.ask("Host", default=str(runtime["host"]))
                 try:
-                    port = int(Prompt.ask("Port", default=str(runtime["port"])))
-                    if not 1 <= port <= 65535:
-                        raise ValueError("Port must be between 1 and 65535")
+                    port = ask_validated("Port", runtime["port"], int,
+                                         lambda value: 1 <= value <= 65535,
+                                         "Port must be between 1 and 65535")
                     save_model_runtime_settings({"host": host, "port": port})
                     console.print(f"[green]Server address saved for {model.name}.[/green]")
                 except ValueError as exc:
@@ -1174,19 +1246,27 @@ def settings_menu() -> None:
                 updated = {}
                 for key, typ in (("temperature", float), ("top_p", float),
                                  ("top_k", int), ("repeat_penalty", float)):
-                    raw = Prompt.ask(key, default=str(params[key]))
-                    try:
-                        updated[key] = typ(raw)
-                    except ValueError:
-                        console.print(f"[yellow]Kept previous {key} value.[/yellow]")
+                    if key == "temperature":
+                        valid = lambda value: value >= 0
+                        hint = "Must be 0 or greater"
+                    elif key == "top_p":
+                        valid = lambda value: 0 < value <= 1
+                        hint = "Must be greater than 0 and at most 1"
+                    elif key == "top_k":
+                        valid = lambda value: value >= 0
+                        hint = "Must be 0 or greater"
+                    else:
+                        valid = lambda value: value > 0
+                        hint = "Must be greater than 0"
+                    updated[key] = ask_validated(key, params[key], typ, valid, hint)
                 save_generation_settings(updated)
                 console.print(f"[green]Generation parameters saved for {model.name}.[/green]")
                 pause()
             elif choice == "5":
                 try:
-                    timeout = int(Prompt.ask("Request timeout in seconds", default=str(runtime["timeout"])))
-                    if timeout < 10:
-                        raise ValueError("Timeout must be at least 10 seconds")
+                    timeout = ask_validated("Request timeout in seconds", runtime["timeout"], int,
+                                             lambda value: value >= 10,
+                                             "Timeout must be at least 10 seconds")
                     save_model_runtime_settings({"timeout": timeout})
                     console.print(f"[green]Request timeout saved for {model.name}.[/green]")
                 except ValueError as exc:

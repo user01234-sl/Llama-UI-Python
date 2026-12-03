@@ -1,6 +1,14 @@
-# Llama-UI 0.7.1
+# Llama-UI 0.7.2
 
 A Python package providing a friendly Rich-powered terminal frontend for `llama.cpp`, designed with Termux on Android in mind.
+
+
+## What's new in 0.7.2
+
+- Navigate every application menu with Up/Down and Enter; Escape/Ctrl+C cancels the current menu. Mouse selection is also supported where the terminal allows it.
+- Model and saved-chat selection now use the same keyboard menu instead of asking for item numbers.
+- Numeric settings validate input and retry invalid values; pressing Enter keeps the displayed default. Generation parameters are checked against sensible ranges.
+- Assistant responses progressively re-render as Rich Markdown while tokens arrive, including headings, lists, emphasis, and code fences.
 
 ## Install in Termux
 
@@ -42,7 +50,7 @@ Llama-UI does not include or compile llama.cpp. You need a working `llama-server
 
 - Python 3.9 or newer
 - `rich` (installed automatically by pip)
-- `prompt-toolkit` (installed automatically by pip; provides editable input and arrow-key history)
+- `prompt-toolkit` (installed automatically by pip; provides keyboard-driven menus, editable input, and arrow-key history)
 - A working `llama.cpp` build that provides `llama-server`
 
 ## First launch

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from llama_ui import app
@@ -145,6 +146,23 @@ class AttachmentTests(unittest.TestCase):
         source.write_bytes(b"pdf")
         with self.assertRaises(ValueError):
             app.prepare_attachment(str(source))
+
+
+class InputHandlingTests(unittest.TestCase):
+    def test_validated_input_retries_then_accepts_value(self):
+        with patch.object(app.Prompt, "ask", side_effect=["bad", "7000"]):
+            value = app.ask_validated("Port", 8080, int, lambda item: 1 <= item <= 65535)
+        self.assertEqual(value, 7000)
+
+    def test_validated_input_keeps_default_on_blank(self):
+        with patch.object(app.Prompt, "ask", return_value=""):
+            value = app.ask_validated("Port", 8080, int, lambda item: 1 <= item <= 65535)
+        self.assertEqual(value, 8080)
+
+    def test_menu_uses_keyboard_choice_and_returns_selected_value(self):
+        with patch.object(app, "_run_keyboard_menu", return_value="2") as chooser:
+            self.assertEqual(app.menu("Example", ["First", "Second"]), "2")
+        chooser.assert_called_once_with("Example", ["First", "Second"])
 
 
 if __name__ == "__main__":
