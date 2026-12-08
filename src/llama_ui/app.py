@@ -18,6 +18,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
+from . import __version__
 
 try:
     from rich.console import Console
@@ -42,7 +43,7 @@ except ImportError as exc:
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.8.1"
+VERSION = __version__
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
