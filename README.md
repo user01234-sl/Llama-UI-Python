@@ -1,7 +1,13 @@
-# Llama-UI 0.8.0
+# Llama-UI 0.8.1
 
 A Python package providing a friendly Rich-powered terminal frontend for `llama.cpp`, designed with Termux on Android in mind.
 
+
+## What's new in 0.8.1
+
+- Server controls now use one toggle action: it starts Llama-UI's server when stopped and stops it when running.
+- Exiting Llama-UI, including Ctrl+C and SIGTERM shutdown, stops a server process started by this session.
+- Servers started outside this Llama-UI session are detected but are never terminated by the toggle or application exit.
 
 ## What's new in 0.8.0
 
@@ -91,7 +97,7 @@ It also asks for your GGUF model folder. Select a model in **Models** before con
   - `/exit` — return to the main menu.
 - Ctrl+C interrupts a response; partial output is retained in the conversation.
 - Conversation history: view, load, and delete saved chats. Thinking sections are retained when present.
-- Server controls: start, stop, and inspect logs.
+- Server controls: toggle the managed server between started and stopped, and inspect logs. Exiting the app shuts down its managed server.
 
 ## Model profiles and device settings
 
@@ -147,4 +153,4 @@ The configuration directory respects `XDG_CONFIG_HOME`.
 - Public Hugging Face files are supported; private/gated repositories are not supported by the built-in downloader.
 - Generation speed is approximate words/second, not tokenizer-accurate tokens/second.
 - GPU offload depends on your llama.cpp build and Android device.
-- Llama-UI starts/stops server processes it launches itself. It does not automatically stop an external server that was already running.
+- Llama-UI only starts/stops server processes it launches itself. An external server that was already running is never terminated by Llama-UI.
