@@ -42,7 +42,7 @@ except ImportError as exc:
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.7.2"
+VERSION = "0.8.0"
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
@@ -364,6 +364,98 @@ def find_source_binary(directory: Path) -> Path | None:
     return None
 
 
+def scan_source_installation(
+    search_roots: list[Path] | None = None, max_depth: int = 6
+) -> dict[str, object]:
+    """Find a llama-server binary and directories containing its shared libraries.
+
+    The default scan is deliberately limited to the user's home and Termux
+    prefix. It does not follow symlinks or enter shared storage, model folders,
+    caches, or other large/unrelated directories.
+    """
+    home = Path.home()
+    prefix = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
+    roots = search_roots if search_roots is not None else [home, prefix]
+    excluded = {
+        ".git", ".cache", ".local", ".npm", ".gradle", ".termux",
+        "__pycache__", "cache", "caches", "downloads", "models",
+        "node_modules", "proc", "sys", "dev", "storage", "tmp",
+        "venv", ".venv", "site-packages",
+    }
+    binaries: list[Path] = []
+    library_dirs: set[Path] = set()
+    visited_roots: set[Path] = set()
+
+    for raw_root in roots:
+        root = Path(raw_root).expanduser()
+        try:
+            root = root.resolve()
+        except OSError:
+            continue
+        if root in visited_roots or not root.is_dir():
+            continue
+        visited_roots.add(root)
+
+        def walk_error(_error: OSError) -> None:
+            return
+
+        for current, dirnames, filenames in os.walk(
+            root, topdown=True, followlinks=False, onerror=walk_error
+        ):
+            current_path = Path(current)
+            try:
+                depth = len(current_path.relative_to(root).parts)
+            except ValueError:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                name for name in dirnames
+                if name not in excluded and not name.startswith(".")
+                and depth < max_depth
+            ]
+
+            if "llama-server" in filenames:
+                candidate = current_path / "llama-server"
+                if candidate.is_file():
+                    binaries.append(candidate)
+
+            if any(
+                name.startswith(("libllama", "libggml", "libmtmd"))
+                and ".so" in name
+                for name in filenames
+            ):
+                library_dirs.add(current_path)
+
+    def binary_rank(path: Path) -> tuple[int, int, str]:
+        parts = path.parts
+        if "llama.cpp" in parts and "build" in parts and path.parent.name == "bin":
+            priority = 0
+        elif path.parent.name == "bin" and "usr" in parts:
+            priority = 1
+        else:
+            priority = 2
+        return priority, len(parts), str(path)
+
+    binary = min(binaries, key=binary_rank).resolve() if binaries else None
+    libraries = sorted(str(path.resolve()) for path in library_dirs)
+    return {
+        "server_binary": str(binary) if binary else "",
+        "binary_dir": str(binary.parent) if binary else "",
+        "library_dirs": libraries,
+    }
+
+
+def apply_source_scan() -> dict[str, object]:
+    """Apply discovered source-build paths without erasing existing paths on misses."""
+    result = scan_source_installation()
+    if result["server_binary"]:
+        cfg["server_binary"] = result["server_binary"]
+        cfg["binary_dir"] = result["binary_dir"]
+    if result["library_dirs"]:
+        cfg["library_dirs"] = result["library_dirs"]
+    return result
+
+
 def setup_wizard(force: bool = False) -> None:
     if cfg.get("setup_complete") and not force:
         return
@@ -387,32 +479,52 @@ def setup_wizard(force: bool = False) -> None:
         console.print("[green]Using the command from your Termux PATH.[/green]")
     else:
         cfg["install_type"] = "source"
-        default_dir = str(Path.home() / "llama.cpp" / "build" / "bin")
-        binary_dir = Prompt.ask(
-            "Directory containing the compiled llama-server binary",
-            default=default_dir,
-        ).strip()
-        binary_dir = str(Path(binary_dir).expanduser())
-        cfg["binary_dir"] = binary_dir
-        found = find_source_binary(Path(binary_dir).expanduser())
-        if found:
-            cfg["server_binary"] = str(found)
-            console.print(f"[green]Found:[/green] {found}")
+        if not force:
+            console.print("[cyan]Scanning your home and Termux directories for llama.cpp...[/cyan]")
+            scan = apply_source_scan()
         else:
-            candidate = Path(binary_dir).expanduser()
-            if candidate.name == "llama-server":
-                cfg["server_binary"] = str(candidate)
+            # Re-running the setup wizard is not an implicit rescan. The
+            # dedicated Settings action is the only way to repeat discovery.
+            scan = {"server_binary": "", "binary_dir": "", "library_dirs": []}
+
+        if scan["server_binary"]:
+            console.print(f"[green]Found server:[/green] {scan['server_binary']}")
+        else:
+            console.print("[yellow]No llama-server binary found automatically.[/yellow]" if not force else "[dim]Automatic scanning skipped.[/dim]")
+            default_dir = str(Path.home() / "llama.cpp" / "build" / "bin")
+            binary_dir = Prompt.ask(
+                "Directory containing the compiled llama-server binary",
+                default=cfg.get("binary_dir") or default_dir,
+            ).strip()
+            binary_dir = str(Path(binary_dir).expanduser())
+            cfg["binary_dir"] = binary_dir
+            found = find_source_binary(Path(binary_dir))
+            if found:
+                cfg["server_binary"] = str(found)
+                console.print(f"[green]Found:[/green] {found}")
             else:
-                cfg["server_binary"] = str(candidate / "llama-server")
-            console.print("[yellow]Could not verify the binary yet; saved the expected path.[/yellow]")
-        libs = Prompt.ask(
-            "Library directories (comma-separated; include build/bin, build/src or ggml paths as needed)",
-            default=binary_dir,
-        )
-        cfg["library_dirs"] = [
-            str(Path(item.strip()).expanduser())
-            for item in libs.split(",") if item.strip()
-        ]
+                candidate = Path(binary_dir)
+                cfg["server_binary"] = str(
+                    candidate if candidate.name == "llama-server"
+                    else candidate / "llama-server"
+                )
+                console.print("[yellow]Could not verify the binary yet; saved the expected path.[/yellow]")
+
+        if scan["library_dirs"]:
+            console.print("[green]Shared libraries found in:[/green]")
+            for directory in scan["library_dirs"]:
+                console.print(f"  {directory}")
+        else:
+            default_libs = cfg.get("library_dirs") or cfg.get("binary_dir", "")
+            libs = Prompt.ask(
+                "Library directories (comma-separated)",
+                default=",".join(default_libs) if isinstance(default_libs, list) else str(default_libs),
+            )
+            cfg["library_dirs"] = [
+                str(Path(item.strip()).expanduser())
+                for item in libs.split(",") if item.strip()
+            ]
+
 
     cfg["model_dir"] = str(Path(Prompt.ask(
         "Folder for GGUF models", default=cfg["model_dir"]
@@ -885,7 +997,7 @@ def download_hf(repo: str, filename: str) -> str:
     )
     temp = dest.with_suffix(dest.suffix + ".part")
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.7.2"})
+        request = urllib.request.Request(url, headers={"User-Agent": f"Llama-UI/{VERSION}"})
         with urllib.request.urlopen(request, timeout=90) as response, temp.open("wb") as out:
             try:
                 total = int(response.headers.get("Content-Length", "0") or 0)
@@ -1370,6 +1482,7 @@ def settings_menu() -> None:
 
         choices = [
             "Run installation setup again",
+            "Scan for llama-server and shared libraries",
             "Edit model startup flags",
             "Edit model server address (host / port)",
             "Edit generation parameters for selected model",
@@ -1380,19 +1493,36 @@ def settings_menu() -> None:
         choice = menu("Settings", choices)
         if choice == "1":
             setup_wizard(force=True)
-        elif choice in ("2", "3", "4", "5", "6"):
+        elif choice == "2":
+            if cfg.get("install_type") != "source":
+                console.print("[yellow]Directory scanning is for source builds. Select 'Compiled from source' in installation setup first.[/yellow]")
+            else:
+                result = apply_source_scan()
+                if result["server_binary"]:
+                    console.print(f"[green]Server:[/green] {result['server_binary']}")
+                else:
+                    console.print("[yellow]No llama-server binary was found; existing binary settings were kept.[/yellow]")
+                if result["library_dirs"]:
+                    console.print("[green]Shared-library directories:[/green]")
+                    for directory in result["library_dirs"]:
+                        console.print(f"  {directory}")
+                else:
+                    console.print("[yellow]No shared-library directories were found; existing settings were kept.[/yellow]")
+                save_config()
+            pause()
+        elif choice in ("3", "4", "5", "6", "7"):
             if not model:
                 console.print("[yellow]Choose a model first in Models.[/yellow]")
                 pause()
                 continue
             runtime = model_runtime_settings()
-            if choice == "2":
+            if choice == "3":
                 console.print("Enter llama-server flags only. Llama-UI adds the model, host and port.")
                 flags = Prompt.ask("Startup flags", default=str(runtime["startup_flags"]))
                 save_model_runtime_settings({"startup_flags": flags})
                 console.print(f"[green]Startup flags saved for {model.name}.[/green]")
                 pause()
-            elif choice == "3":
+            elif choice == "4":
                 host = Prompt.ask("Host", default=str(runtime["host"]))
                 try:
                     port = ask_validated("Port", runtime["port"], int,
@@ -1403,7 +1533,7 @@ def settings_menu() -> None:
                 except ValueError as exc:
                     console.print(f"[red]Invalid port: {exc}[/red]")
                 pause()
-            elif choice == "4":
+            elif choice == "5":
                 params = generation_settings()
                 updated = {}
                 for key, typ in (("temperature", float), ("top_p", float),
@@ -1424,7 +1554,7 @@ def settings_menu() -> None:
                 save_generation_settings(updated)
                 console.print(f"[green]Generation parameters saved for {model.name}.[/green]")
                 pause()
-            elif choice == "5":
+            elif choice == "6":
                 try:
                     timeout = ask_validated("Request timeout in seconds", runtime["timeout"], int,
                                              lambda value: value >= 10,
