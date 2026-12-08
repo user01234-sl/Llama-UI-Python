@@ -167,3 +167,58 @@ class InputHandlingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class AttachmentSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        app.CFG_DIR = self.root / "config"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_image_attachment_is_copied_into_app_storage(self):
+        source = self.root / "photo.jpg"
+        source.write_bytes(b"fake-jpeg-data")
+
+        attachment = app.prepare_attachment(str(source))
+
+        stored = Path(attachment["path"])
+        self.assertTrue(stored.is_file())
+        self.assertNotEqual(stored, source.resolve())
+        source.unlink()
+        history = app.build_api_history([
+            {"role": "user", "content": "Describe this.", "attachment": attachment}
+        ])
+        self.assertTrue(
+            history[0]["content"][1]["image_url"]["url"].startswith(
+                "data:image/jpeg;base64,"
+            )
+        )
+
+    def test_oversized_attachment_is_rejected(self):
+        source = self.root / "large.txt"
+        source.write_bytes(b"x" * (app.MAX_ATTACHMENT_BYTES + 1))
+        with self.assertRaisesRegex(ValueError, "too large"):
+            app.prepare_attachment(str(source))
+
+    def test_unsupported_hugging_face_extension_is_rejected(self):
+        app.cfg = {"model_dir": str(self.root / "models")}
+        result = app.download_hf("owner/repo", "model.bin")
+        self.assertIn(".gguf", result)
+
+    def test_hugging_face_path_traversal_is_rejected(self):
+        app.cfg = {"model_dir": str(self.root / "models")}
+        result = app.download_hf("owner/repo", "../model.gguf")
+        self.assertIn("exact .gguf", result)
+
+
+class SetupWizardTests(unittest.TestCase):
+    def test_escape_cancels_setup_without_selecting_source_build(self):
+        app.cfg = {"setup_complete": False}
+        with patch.object(app, "heading"), patch.object(app, "menu", return_value="0"):
+            app.setup_wizard()
+        self.assertNotIn("install_type", app.cfg)
+        self.assertFalse(app.cfg["setup_complete"])

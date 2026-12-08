@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -314,6 +315,9 @@ def setup_wizard(force: bool = False) -> None:
         "Pre-compiled package from the Termux repository",
         "Compiled from source",
     ])
+    if kind == "0":
+        console.print("[yellow]Setup cancelled.[/yellow]")
+        return
     if kind == "1":
         cfg["install_type"] = "termux-package"
         cfg["server_binary"] = Prompt.ask(
@@ -509,13 +513,21 @@ def start_server() -> str:
                 env=server_environment(), start_new_session=True,
             )
         server_model_key = key
-        time.sleep(1.0)
-        if server_proc.poll() is not None:
-            code = server_proc.returncode
-            server_proc = None
-            server_model_key = None
-            return f"llama-server exited with code {code}. Check {LOG_FILE}"
-        return f"Started llama-server for {model.name} (PID {server_proc.pid})."
+        deadline = time.monotonic() + SERVER_STARTUP_TIMEOUT
+        while time.monotonic() < deadline:
+            if server_proc.poll() is not None:
+                code = server_proc.returncode
+                server_proc = None
+                server_model_key = None
+                return f"llama-server exited with code {code}. Check {LOG_FILE}"
+            if server_online():
+                return f"Started llama-server for {model.name} (PID {server_proc.pid})."
+            time.sleep(0.25)
+        stop_server()
+        return (
+            f"llama-server did not become ready within "
+            f"{SERVER_STARTUP_TIMEOUT:.0f} seconds. Check {LOG_FILE}"
+        )
     except (OSError, ValueError) as exc:
         server_proc = None
         server_model_key = None
@@ -583,6 +595,8 @@ class ThinkTagParser:
 
 TEXT_ATTACHMENT_EXTENSIONS = {".txt", ".md"}
 IMAGE_ATTACHMENT_MIME = {".jpg": "image/jpeg", ".png": "image/png"}
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+SERVER_STARTUP_TIMEOUT = 15.0
 
 
 def prepare_attachment(raw_path: str) -> dict:
@@ -592,6 +606,15 @@ def prepare_attachment(raw_path: str) -> dict:
     if not path.is_file():
         raise ValueError("File not found or is not a regular file.")
     path = path.resolve()
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"Could not inspect attachment: {exc}") from exc
+    if size > MAX_ATTACHMENT_BYTES:
+        raise ValueError(
+            f"Attachment is too large ({size / 1024 / 1024:.1f} MiB). "
+            f"Maximum size is {MAX_ATTACHMENT_BYTES // 1024 // 1024} MiB."
+        )
     suffix = path.suffix.lower()
     if suffix in TEXT_ATTACHMENT_EXTENSIONS:
         try:
@@ -600,7 +623,12 @@ def prepare_attachment(raw_path: str) -> dict:
             raise ValueError("Text attachments must be UTF-8 encoded.") from exc
         return {"name": path.name, "path": str(path), "kind": "text", "text": content}
     if suffix in IMAGE_ATTACHMENT_MIME:
-        return {"name": path.name, "path": str(path), "kind": "image"}
+        # Keep a private copy so saved conversations survive source-file moves/deletions.
+        attachment_dir = CFG_DIR / "attachments"
+        attachment_dir.mkdir(parents=True, exist_ok=True)
+        stored_path = attachment_dir / f"{uuid.uuid4().hex}{suffix}"
+        shutil.copy2(path, stored_path)
+        return {"name": path.name, "path": str(stored_path), "kind": "image"}
     raise ValueError("Supported formats: .txt, .md, .jpg, .png")
 
 
@@ -729,8 +757,15 @@ def load_chat(path: Path) -> None:
 def download_hf(repo: str, filename: str) -> str:
     repo = repo.strip().strip("/")
     filename = filename.strip().lstrip("/")
-    if not repo or "/" not in repo or not filename or ".." in Path(filename).parts:
-        return "Enter a repository as owner/name and an exact file path."
+    repo_parts = repo.split("/")
+    if (
+        len(repo_parts) != 2
+        or not all(repo_parts)
+        or not filename
+        or ".." in Path(filename).parts
+        or Path(filename).suffix.lower() != ".gguf"
+    ):
+        return "Enter a repository as owner/name and an exact .gguf file path."
     name = Path(filename).name
     dest = Path(cfg["model_dir"]).expanduser() / name
     if dest.exists():
