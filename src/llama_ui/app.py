@@ -1642,14 +1642,20 @@ def help_screen() -> None:
 
 
 def main() -> None:
-    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    # Termux may send SIGHUP when its terminal session closes; SIGTERM is
+    # also handled. Raising SystemExit lets the finally block stop our child.
+    shutdown_signals = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        shutdown_signals.append(signal.SIGHUP)
+    previous_handlers = {
+        signum: signal.getsignal(signum) for signum in shutdown_signals
+    }
 
     def handle_termination(signum, _frame) -> None:
-        # Raising SystemExit runs the finally block below, allowing a managed
-        # llama-server process group to be shut down cleanly on SIGTERM.
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, handle_termination)
+    for signum in shutdown_signals:
+        signal.signal(signum, handle_termination)
     try:
         load_config()
         setup_wizard()
@@ -1689,7 +1695,8 @@ def main() -> None:
             if server_proc is not None:
                 console.print(f"[yellow]Shutting down Llama-UI server: {stop_server()}[/yellow]")
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            for signum, previous_handler in previous_handlers.items():
+                signal.signal(signum, previous_handler)
 
 
 if __name__ == "__main__":
