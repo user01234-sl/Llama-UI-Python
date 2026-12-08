@@ -165,8 +165,6 @@ class InputHandlingTests(unittest.TestCase):
         chooser.assert_called_once_with("Example", ["First", "Second"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 
@@ -222,3 +220,164 @@ class SetupWizardTests(unittest.TestCase):
             app.setup_wizard()
         self.assertNotIn("install_type", app.cfg)
         self.assertFalse(app.cfg["setup_complete"])
+
+
+
+class ConfigValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        app.CFG_DIR = root / "config"
+        app.CFG_FILE = app.CFG_DIR / "config.json"
+        app.CHATS_DIR = app.CFG_DIR / "chats"
+        app.LOG_FILE = app.CFG_DIR / "server.log"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_malformed_top_level_values_fall_back_to_defaults(self):
+        app.CFG_DIR.mkdir(parents=True)
+        app.CFG_FILE.write_text(json.dumps({
+            "setup_complete": "yes",
+            "install_type": "unknown",
+            "model_dir": 42,
+            "library_dirs": "not-a-list",
+            "port": "not-a-number",
+            "model_profiles": ["bad"],
+        }), encoding="utf-8")
+
+        app.load_config()
+
+        self.assertIs(app.cfg["setup_complete"], app.DEFAULTS["setup_complete"])
+        self.assertEqual(app.cfg["install_type"], app.DEFAULTS["install_type"])
+        self.assertEqual(app.cfg["model_dir"], app.DEFAULTS["model_dir"])
+        self.assertEqual(app.cfg["library_dirs"], [])
+        self.assertEqual(app.cfg["model_profiles"], {})
+
+    def test_invalid_profile_values_are_replaced_individually(self):
+        app.CFG_DIR.mkdir(parents=True)
+        app.CFG_FILE.write_text(json.dumps({
+            "model_profiles": {
+                "/models/test.gguf": {
+                    "port": 99999,
+                    "temperature": "hot",
+                    "host": "127.0.0.1",
+                    "system_prompt": 123,
+                }
+            }
+        }), encoding="utf-8")
+
+        app.load_config()
+        profile = app.cfg["model_profiles"]["/models/test.gguf"]
+
+        self.assertEqual(profile["port"], app.MODEL_PROFILE_DEFAULTS["port"])
+        self.assertEqual(profile["temperature"], app.MODEL_PROFILE_DEFAULTS["temperature"])
+        self.assertEqual(profile["host"], "127.0.0.1")
+        self.assertEqual(profile["system_prompt"], app.MODEL_PROFILE_DEFAULTS["system_prompt"])
+
+
+
+class DownloadIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        app.cfg = {"model_dir": str(self.root / "models")}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_truncated_download_is_not_saved_as_a_model(self):
+        class Response:
+            headers = {"Content-Length": "12"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size):
+                if not hasattr(self, "sent"):
+                    self.sent = True
+                    return b"short"
+                return b""
+
+        with patch.object(app.urllib.request, "urlopen", return_value=Response()):
+            result = app.download_hf("owner/repo", "model.gguf")
+
+        self.assertIn("Incomplete download", result)
+        self.assertEqual(list((self.root / "models").glob("*.gguf")), [])
+        self.assertEqual(list((self.root / "models").glob("*.part")), [])
+
+
+class ServerStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        app.CFG_DIR = root / "config"
+        app.LOG_FILE = app.CFG_DIR / "server.log"
+        self.model = root / "sample.gguf"
+        self.model.write_bytes(b"model")
+        self.old_proc = app.server_proc
+        self.old_key = app.server_model_key
+        app.server_proc = None
+        app.server_model_key = None
+
+    def tearDown(self):
+        app.server_proc = self.old_proc
+        app.server_model_key = self.old_key
+        self.temp.cleanup()
+
+    def _prepare_start(self, process):
+        patches = [
+            patch.object(app, "selected_model", return_value=self.model),
+            patch.object(app, "model_settings_key", return_value=str(self.model)),
+            patch.object(app, "server_online", side_effect=[False, True]),
+            patch.object(app, "binary_path", return_value="llama-server"),
+            patch.object(app.shutil, "which", return_value="/usr/bin/llama-server"),
+            patch.object(app, "model_runtime_settings", return_value={
+                "startup_flags": "-c 128", "host": "127.0.0.1",
+                "port": 8080, "timeout": 30,
+            }),
+            patch.object(app, "server_environment", return_value={}),
+            patch.object(app.subprocess, "Popen", return_value=process),
+            patch.object(app.time, "sleep"),
+        ]
+        return patches
+
+    def test_start_server_waits_until_health_check_succeeds(self):
+        class Process:
+            pid = 1234
+            returncode = None
+
+            def poll(self):
+                return None
+
+        process = Process()
+        patches = self._prepare_start(process)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8]:
+            result = app.start_server()
+
+        self.assertIn("Started llama-server", result)
+        self.assertIs(app.server_proc, process)
+
+    def test_start_server_reports_early_process_exit(self):
+        class Process:
+            pid = 1234
+            returncode = 2
+
+            def poll(self):
+                return 2
+
+        process = Process()
+        patches = self._prepare_start(process)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8]:
+            result = app.start_server()
+
+        self.assertIn("exited with code 2", result)
+        self.assertIsNone(app.server_proc)
+        self.assertIsNone(app.server_model_key)
+
+
+if __name__ == "__main__":
+    unittest.main()

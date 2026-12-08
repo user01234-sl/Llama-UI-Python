@@ -92,6 +92,62 @@ chat: list[dict[str, str]] = []
 chat_title = "New chat"
 
 
+
+def _valid_profile_value(key: str, value: object) -> bool:
+    """Return whether a persisted profile value has a safe, expected type/range."""
+    if key in ("startup_flags", "host", "system_prompt"):
+        return isinstance(value, str)
+    if key == "port":
+        return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+    if key == "timeout":
+        return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 86400
+    if key == "top_k":
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100000
+    if key in ("temperature", "top_p", "repeat_penalty"):
+        return (
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= float(value) <= (2 if key == "repeat_penalty" else 100)
+        )
+    return False
+
+
+def _sanitize_config_values() -> None:
+    """Replace malformed persisted settings with defaults without losing valid values."""
+    for key in ("setup_complete",):
+        if not isinstance(cfg.get(key), bool):
+            cfg[key] = DEFAULTS[key]
+    for key in ("install_type", "server_binary", "binary_dir", "model_dir", "model"):
+        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
+            cfg[key] = DEFAULTS[key]
+    if cfg.get("install_type") not in ("termux-package", "source"):
+        cfg["install_type"] = DEFAULTS["install_type"]
+    if not isinstance(cfg.get("library_dirs"), list):
+        cfg["library_dirs"] = []
+    else:
+        cfg["library_dirs"] = [item for item in cfg["library_dirs"] if isinstance(item, str)]
+    for key, default in DEFAULTS.items():
+        if key in PROFILE_KEYS:
+            continue
+        if key in ("setup_complete", "install_type", "server_binary", "binary_dir",
+                   "model_dir", "model", "library_dirs"):
+            continue
+        if key in cfg and type(cfg[key]) is not type(default):
+            cfg[key] = default
+
+    profiles = cfg.get("model_profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+    clean_profiles = {}
+    for model_key, raw_profile in profiles.items():
+        if not isinstance(model_key, str) or not isinstance(raw_profile, dict):
+            continue
+        profile = dict(MODEL_PROFILE_DEFAULTS)
+        for key, value in raw_profile.items():
+            if key in PROFILE_KEYS and _valid_profile_value(key, value):
+                profile[key] = value
+        clean_profiles[model_key] = profile
+    cfg["model_profiles"] = clean_profiles
+
 def load_config() -> None:
     """Load device settings and migrate legacy settings into model profiles."""
     global cfg
@@ -106,6 +162,7 @@ def load_config() -> None:
 
     cfg = DEFAULTS.copy()
     cfg.update(saved)
+    _sanitize_config_values()
     profiles = cfg.get("model_profiles")
     if not isinstance(profiles, dict):
         profiles = {}
@@ -164,6 +221,8 @@ def load_config() -> None:
             if pending:
                 cfg["_legacy_profile_pending"] = pending
 
+    # Revalidate profiles created during legacy migration as well.
+    _sanitize_config_values()
     Path(cfg["model_dir"]).expanduser().mkdir(parents=True, exist_ok=True)
 
 
@@ -767,7 +826,12 @@ def download_hf(repo: str, filename: str) -> str:
     ):
         return "Enter a repository as owner/name and an exact .gguf file path."
     name = Path(filename).name
-    dest = Path(cfg["model_dir"]).expanduser() / name
+    model_dir = Path(cfg["model_dir"]).expanduser()
+    try:
+        model_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"Could not create model folder: {exc}"
+    dest = model_dir / name
     if dest.exists():
         return f"Already exists: {dest}"
     url = (
@@ -778,7 +842,19 @@ def download_hf(repo: str, filename: str) -> str:
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "Llama-UI/0.7.2"})
         with urllib.request.urlopen(request, timeout=90) as response, temp.open("wb") as out:
-            total = int(response.headers.get("Content-Length", "0") or 0)
+            try:
+                total = int(response.headers.get("Content-Length", "0") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            if total < 0:
+                raise ValueError("The server returned an invalid content length.")
+            if total:
+                free_bytes = shutil.disk_usage(model_dir).free
+                if total > free_bytes:
+                    raise OSError(
+                        f"Not enough free space: need about {total / 1024**3:.2f} GB, "
+                        f"have {free_bytes / 1024**3:.2f} GB."
+                    )
             done = 0
             while True:
                 chunk = response.read(1024 * 1024)
@@ -791,6 +867,12 @@ def download_hf(repo: str, filename: str) -> str:
                         f"\rDownloaded {done / 1024**3:.2f} / {total / 1024**3:.2f} GB",
                         end="",
                     )
+            if total and done != total:
+                raise OSError(
+                    f"Incomplete download: received {done} of {total} bytes."
+                )
+            if done == 0:
+                raise OSError("The server returned an empty file.")
         temp.replace(dest)
         console.print()
         return f"Downloaded {dest.name} ({done / 1024**3:.2f} GB)."
