@@ -222,3 +222,57 @@ class SetupWizardTests(unittest.TestCase):
             app.setup_wizard()
         self.assertNotIn("install_type", app.cfg)
         self.assertFalse(app.cfg["setup_complete"])
+
+
+
+class ConfigValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        app.CFG_DIR = root / "config"
+        app.CFG_FILE = app.CFG_DIR / "config.json"
+        app.CHATS_DIR = app.CFG_DIR / "chats"
+        app.LOG_FILE = app.CFG_DIR / "server.log"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_malformed_top_level_values_fall_back_to_defaults(self):
+        app.CFG_DIR.mkdir(parents=True)
+        app.CFG_FILE.write_text(json.dumps({
+            "setup_complete": "yes",
+            "install_type": "unknown",
+            "model_dir": 42,
+            "library_dirs": "not-a-list",
+            "port": "not-a-number",
+            "model_profiles": ["bad"],
+        }), encoding="utf-8")
+
+        app.load_config()
+
+        self.assertIs(app.cfg["setup_complete"], app.DEFAULTS["setup_complete"])
+        self.assertEqual(app.cfg["install_type"], app.DEFAULTS["install_type"])
+        self.assertEqual(app.cfg["model_dir"], app.DEFAULTS["model_dir"])
+        self.assertEqual(app.cfg["library_dirs"], [])
+        self.assertEqual(app.cfg["model_profiles"], {})
+
+    def test_invalid_profile_values_are_replaced_individually(self):
+        app.CFG_DIR.mkdir(parents=True)
+        app.CFG_FILE.write_text(json.dumps({
+            "model_profiles": {
+                "/models/test.gguf": {
+                    "port": 99999,
+                    "temperature": "hot",
+                    "host": "127.0.0.1",
+                    "system_prompt": 123,
+                }
+            }
+        }), encoding="utf-8")
+
+        app.load_config()
+        profile = app.cfg["model_profiles"]["/models/test.gguf"]
+
+        self.assertEqual(profile["port"], app.MODEL_PROFILE_DEFAULTS["port"])
+        self.assertEqual(profile["temperature"], app.MODEL_PROFILE_DEFAULTS["temperature"])
+        self.assertEqual(profile["host"], "127.0.0.1")
+        self.assertEqual(profile["system_prompt"], app.MODEL_PROFILE_DEFAULTS["system_prompt"])
