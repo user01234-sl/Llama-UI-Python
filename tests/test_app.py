@@ -243,6 +243,60 @@ class AttachmentSafetyTests(unittest.TestCase):
         self.assertIn("exact .gguf", result)
 
 
+class SourceInstallationScanTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_scan_finds_server_and_shared_library_directories(self):
+        build_bin = self.root / "llama.cpp" / "build" / "bin"
+        build_src = self.root / "llama.cpp" / "build" / "src"
+        build_bin.mkdir(parents=True)
+        build_src.mkdir(parents=True)
+        (build_bin / "llama-server").write_text("binary", encoding="utf-8")
+        (build_bin / "libllama.so").write_text("library", encoding="utf-8")
+        (build_src / "libggml-base.so").write_text("library", encoding="utf-8")
+
+        result = app.scan_source_installation([self.root])
+
+        self.assertEqual(result["server_binary"], str((build_bin / "llama-server").resolve()))
+        self.assertEqual(result["binary_dir"], str(build_bin.resolve()))
+        self.assertEqual(
+            set(result["library_dirs"]),
+            {str(build_bin.resolve()), str(build_src.resolve())},
+        )
+
+    def test_scan_respects_depth_limit_and_skips_storage(self):
+        deep = self.root / "a" / "b" / "c" / "d" / "e" / "f" / "g"
+        deep.mkdir(parents=True)
+        (deep / "llama-server").write_text("binary", encoding="utf-8")
+        storage = self.root / "storage"
+        storage.mkdir()
+        (storage / "llama-server").write_text("binary", encoding="utf-8")
+
+        result = app.scan_source_installation([self.root], max_depth=4)
+
+        self.assertEqual(result["server_binary"], "")
+
+    def test_apply_scan_keeps_existing_values_when_nothing_is_found(self):
+        app.cfg = {
+            "server_binary": "/custom/llama-server",
+            "binary_dir": "/custom",
+            "library_dirs": ["/custom/lib"],
+        }
+        with patch.object(app, "scan_source_installation", return_value={
+            "server_binary": "", "binary_dir": "", "library_dirs": [],
+        }):
+            app.apply_source_scan()
+
+        self.assertEqual(app.cfg["server_binary"], "/custom/llama-server")
+        self.assertEqual(app.cfg["binary_dir"], "/custom")
+        self.assertEqual(app.cfg["library_dirs"], ["/custom/lib"])
+
+
 class SetupWizardTests(unittest.TestCase):
     def test_escape_cancels_setup_without_selecting_source_build(self):
         app.cfg = {"setup_complete": False}
