@@ -42,7 +42,7 @@ except ImportError as exc:
     raise SystemExit(1)
 
 APP = "Llama-UI"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 console = Console()
 CFG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llama-ui"
 CFG_FILE = CFG_DIR / "config.json"
@@ -703,6 +703,25 @@ def start_server() -> str:
         server_proc = None
         server_model_key = None
         return f"Could not start server: {exc}"
+
+def toggle_server() -> str:
+    """Start the managed server when stopped, or stop it when running.
+
+    A server that was started outside this Llama-UI process is never killed.
+    """
+    if server_proc is not None:
+        if server_proc.poll() is None:
+            return stop_server()
+        # Clear a stale process handle before deciding whether to start again.
+        stop_server()
+
+    if server_online():
+        return (
+            "A server is already responding at this address, but it was not "
+            "started by this Llama-UI session. It was left running."
+        )
+    return start_server()
+
 
 def stop_server() -> str:
     global server_proc, server_model_key
@@ -1581,14 +1600,11 @@ def server_menu() -> None:
         else:
             console.print("[yellow]Select a model to see its server endpoint and runtime settings.[/yellow]")
         console.print(f"Status: {'[green]ONLINE[/green]' if server_online() else '[red]OFFLINE[/red]'}")
-        choice = menu("Server controls", ["Start", "Stop", "Show recent log", "Back"])
+        choice = menu("Server controls", ["Toggle server (start / stop)", "Show recent log", "Back"])
         if choice == "1":
-            console.print(start_server())
+            console.print(toggle_server())
             pause()
         elif choice == "2":
-            console.print(stop_server())
-            pause()
-        elif choice == "3":
             heading("Server log")
             try:
                 lines = LOG_FILE.read_text(errors="replace").splitlines()[-35:]
@@ -1626,41 +1642,54 @@ def help_screen() -> None:
 
 
 def main() -> None:
-    load_config()
-    setup_wizard()
-    while True:
-        heading("Terminal workspace for llama.cpp")
-        model = selected_model()
-        console.print(f"Model: [bold]{model.name if model else 'not selected'}[/bold]")
-        console.print(f"Server: {'[green]ONLINE[/green]' if server_online() else '[red]OFFLINE[/red]'}")
-        choice = menu("Main menu", [
-            "Chat",
-            "Models — choose, import or download GGUF",
-            "Server — start, stop and logs",
-            "History — view, load or delete chats",
-            "Settings",
-            "System prompt — view, edit or delete",
-            "Help",
-            "Exit",
-        ])
-        if choice == "1":
-            chat_menu()
-        elif choice == "2":
-            models_menu()
-        elif choice == "3":
-            server_menu()
-        elif choice == "4":
-            history_menu()
-        elif choice == "5":
-            settings_menu()
-        elif choice == "6":
-            system_prompt_menu()
-        elif choice == "7":
-            help_screen()
-        else:
-            if server_proc and server_proc.poll() is None:
-                console.print(f"[yellow]Server remains running (PID {server_proc.pid}).[/yellow]")
-            break
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def handle_termination(signum, _frame) -> None:
+        # Raising SystemExit runs the finally block below, allowing a managed
+        # llama-server process group to be shut down cleanly on SIGTERM.
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, handle_termination)
+    try:
+        load_config()
+        setup_wizard()
+        while True:
+            heading("Terminal workspace for llama.cpp")
+            model = selected_model()
+            console.print(f"Model: [bold]{model.name if model else 'not selected'}[/bold]")
+            console.print(f"Server: {'[green]ONLINE[/green]' if server_online() else '[red]OFFLINE[/red]'}")
+            choice = menu("Main menu", [
+                "Chat",
+                "Models — choose, import or download GGUF",
+                "Server — toggle start / stop and view logs",
+                "History — view, load or delete chats",
+                "Settings",
+                "System prompt — view, edit or delete",
+                "Help",
+                "Exit",
+            ])
+            if choice == "1":
+                chat_menu()
+            elif choice == "2":
+                models_menu()
+            elif choice == "3":
+                server_menu()
+            elif choice == "4":
+                history_menu()
+            elif choice == "5":
+                settings_menu()
+            elif choice == "6":
+                system_prompt_menu()
+            elif choice == "7":
+                help_screen()
+            else:
+                break
+    finally:
+        try:
+            if server_proc is not None:
+                console.print(f"[yellow]Shutting down Llama-UI server: {stop_server()}[/yellow]")
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

@@ -563,6 +563,58 @@ class ServerStartupTests(unittest.TestCase):
         self.assertIsNone(app.server_proc)
         self.assertIsNone(app.server_model_key)
 
+    def test_toggle_stops_a_running_managed_server(self):
+        class Process:
+            def poll(self):
+                return None
+
+        process = Process()
+        app.server_proc = process
+        with patch.object(app, "stop_server", return_value="Server stopped.") as stop, \
+             patch.object(app, "start_server") as start:
+            result = app.toggle_server()
+
+        self.assertEqual(result, "Server stopped.")
+        stop.assert_called_once_with()
+        start.assert_not_called()
+
+    def test_toggle_starts_when_managed_server_is_not_running(self):
+        app.server_proc = None
+        with patch.object(app, "server_online", return_value=False), \
+             patch.object(app, "start_server", return_value="Started.") as start:
+            result = app.toggle_server()
+
+        self.assertEqual(result, "Started.")
+        start.assert_called_once_with()
+
+    def test_toggle_does_not_stop_an_external_server(self):
+        app.server_proc = None
+        with patch.object(app, "server_online", return_value=True), \
+             patch.object(app, "start_server") as start:
+            result = app.toggle_server()
+
+        self.assertIn("not started by this Llama-UI session", result)
+        start.assert_not_called()
+
+    def test_main_stops_managed_server_when_exiting(self):
+        class Process:
+            pid = 4321
+
+            def poll(self):
+                return None
+
+        process = Process()
+        app.server_proc = process
+        with patch.object(app, "load_config"), patch.object(app, "setup_wizard"), \
+             patch.object(app, "heading"), patch.object(app, "selected_model", return_value=None), \
+             patch.object(app, "server_online", return_value=False), \
+             patch.object(app, "menu", return_value="0"), \
+             patch.object(app, "stop_server", return_value="Server stopped.") as stop, \
+             patch.object(app.signal, "signal"):
+            app.main()
+
+        stop.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
