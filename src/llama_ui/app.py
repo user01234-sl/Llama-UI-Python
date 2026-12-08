@@ -254,7 +254,7 @@ def model_profile(create: bool = True) -> dict:
     pending = cfg.pop("_legacy_profile_pending", None)
     if isinstance(pending, dict):
         for name, value in pending.items():
-            if name not in PROFILE_KEYS:
+            if name not in PROFILE_KEYS or not _valid_profile_value(name, value):
                 continue
             if name == "system_prompt" and profile.get("system_prompt"):
                 continue
@@ -594,24 +594,50 @@ def start_server() -> str:
 
 def stop_server() -> str:
     global server_proc, server_model_key
-    if not server_proc or server_proc.poll() is not None:
-        server_proc = None
+    process = server_proc
+    if process is None:
         server_model_key = None
         return "No server started by this Llama-UI session."
+
+    def clear_process() -> None:
+        global server_proc, server_model_key
+        server_proc = None
+        server_model_key = None
+
+    if process.poll() is not None:
+        process.wait()
+        clear_process()
+        return "Server was already stopped."
+
     try:
-        os.killpg(server_proc.pid, signal.SIGTERM)
-        server_proc.wait(timeout=6)
-        server_proc = None
-        server_model_key = None
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        # The process may exit between poll() and killpg().
+        process.wait()
+        clear_process()
         return "Server stopped."
+    except OSError as exc:
+        return f"Could not stop server: {exc}"
+
+    try:
+        process.wait(timeout=6)
     except subprocess.TimeoutExpired:
-        os.killpg(server_proc.pid, signal.SIGKILL)
-        server_proc = None
-        server_model_key = None
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            # It exited just as the force-stop signal was being sent.
+            pass
+        except OSError as exc:
+            return f"Could not force-stop server: {exc}"
+        # Always reap the child after SIGKILL before dropping our reference.
+        process.wait()
+        clear_process()
         return "Server force-stopped."
     except OSError as exc:
-        server_model_key = None
         return f"Could not stop server: {exc}"
+
+    clear_process()
+    return "Server stopped."
 
 
 class ThinkTagParser:
@@ -746,33 +772,52 @@ def stream_completion(history: list[dict], on_content, on_thinking=None) -> None
         method="POST",
     )
     parser = ThinkTagParser()
+    completed = False
     with urllib.request.urlopen(req, timeout=int(model_runtime_settings()["timeout"])) as response:
         for raw in response:
             line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
+            if not line or line.startswith(":") or not line.startswith("data:"):
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                completed = True
                 break
             try:
                 obj = json.loads(data)
-                delta = obj["choices"][0].get("delta", {})
-                # llama.cpp and compatible servers use different names for
-                # separately streamed reasoning fields.
-                reasoning = (
-                    delta.get("reasoning_content")
-                    or delta.get("reasoning")
-                    or delta.get("thinking")
-                    or ""
-                )
-                if reasoning:
-                    on_thinking(str(reasoning))
-                content = delta.get("content", "")
-                if isinstance(content, str) and content:
-                    parser.feed(content, on_content, on_thinking)
-            except (ValueError, KeyError, IndexError, TypeError):
+            except ValueError as exc:
+                raise RuntimeError("Received malformed streaming data from llama-server.") from exc
+            if not isinstance(obj, dict) or not isinstance(obj.get("choices"), list):
+                raise RuntimeError("Received an invalid streaming event from llama-server.")
+            # Usage-only events may legitimately contain an empty choices list.
+            if not obj["choices"]:
                 continue
+            choice = obj["choices"][0]
+            if not isinstance(choice, dict):
+                raise RuntimeError("Received an invalid streaming choice from llama-server.")
+            delta = choice.get("delta", {})
+            if not isinstance(delta, dict):
+                raise RuntimeError("Received an invalid streaming delta from llama-server.")
+
+            # llama.cpp and compatible servers use different names for
+            # separately streamed reasoning fields.
+            reasoning = (
+                delta.get("reasoning_content")
+                or delta.get("reasoning")
+                or delta.get("thinking")
+                or ""
+            )
+            if reasoning:
+                on_thinking(str(reasoning))
+            content = delta.get("content", "")
+            if content is not None and not isinstance(content, str):
+                raise RuntimeError("Received non-text content in a streaming event.")
+            if content:
+                parser.feed(content, on_content, on_thinking)
+
+    # Flush any buffered text even when the server closes an incomplete stream.
     parser.finish(on_content, on_thinking)
+    if not completed:
+        raise RuntimeError("The response stream ended before the [DONE] marker.")
 
 def render_markdown(content: str) -> None:
     try:

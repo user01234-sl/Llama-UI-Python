@@ -111,6 +111,36 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(alpha["startup_flags"], app.MODEL_PROFILE_DEFAULTS["startup_flags"])
 
 
+    def test_deferred_migration_validates_values_and_applies_only_once(self):
+        old_config = {
+            "model_dir": str(self.models),
+            "model": "",
+            "startup_flags": "-c 4096",
+            "host": "127.0.0.4",
+            "port": 99999,
+            "timeout": 0,
+            "temperature": 0.4,
+            "top_k": "invalid",
+        }
+        app.CFG_DIR.mkdir(parents=True)
+        app.CFG_FILE.write_text(json.dumps(old_config), encoding="utf-8")
+        app.load_config()
+
+        app.cfg["model"] = str(self.model_a)
+        profile = app.model_profile()
+        self.assertEqual(profile["startup_flags"], "-c 4096")
+        self.assertEqual(profile["host"], "127.0.0.4")
+        self.assertEqual(profile["temperature"], 0.4)
+        self.assertEqual(profile["port"], app.MODEL_PROFILE_DEFAULTS["port"])
+        self.assertEqual(profile["timeout"], app.MODEL_PROFILE_DEFAULTS["timeout"])
+        self.assertEqual(profile["top_k"], app.MODEL_PROFILE_DEFAULTS["top_k"])
+        self.assertNotIn("_legacy_profile_pending", app.cfg)
+
+        app.cfg["model"] = str(self.model_b)
+        other_profile = app.model_profile()
+        self.assertEqual(other_profile["startup_flags"], app.MODEL_PROFILE_DEFAULTS["startup_flags"])
+        self.assertEqual(other_profile["temperature"], app.MODEL_PROFILE_DEFAULTS["temperature"])
+
 class AttachmentTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -310,6 +340,49 @@ class DownloadIntegrityTests(unittest.TestCase):
         self.assertEqual(list((self.root / "models").glob("*.part")), [])
 
 
+class StreamCompletionTests(unittest.TestCase):
+    class Response:
+        def __init__(self, lines):
+            self.lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            return iter(self.lines)
+
+    def _run(self, lines, on_content=None):
+        content = [] if on_content is None else on_content
+        response = self.Response(lines)
+        with patch.object(app, "generation_settings", return_value={
+            "temperature": 0.7, "top_p": 0.9, "top_k": 40, "repeat_penalty": 1.1,
+        }), patch.object(app, "model_runtime_settings", return_value={"timeout": 30}), \
+             patch.object(app, "endpoint", return_value="http://127.0.0.1:8080/v1/chat/completions"), \
+             patch.object(app.urllib.request, "urlopen", return_value=response):
+            app.stream_completion([], content.append)
+        return "".join(content)
+
+    def test_stream_completion_emits_content_and_requires_done_marker(self):
+        result = self._run([
+            b'data: {"choices":[{"delta":{"content":"hello"}}]}\n',
+            b"data: [DONE]\n",
+        ])
+        self.assertEqual(result, "hello")
+
+    def test_stream_completion_reports_missing_done_marker(self):
+        content = []
+        with self.assertRaisesRegex(RuntimeError, r"before the \[DONE\] marker"):
+            self._run([b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'], content)
+        self.assertEqual("".join(content), "partial")
+
+    def test_stream_completion_reports_malformed_event(self):
+        with self.assertRaisesRegex(RuntimeError, "malformed streaming data"):
+            self._run([b"data: not-json\n", b"data: [DONE]\n"])
+
+
 class ServerStartupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -360,6 +433,57 @@ class ServerStartupTests(unittest.TestCase):
 
         self.assertIn("Started llama-server", result)
         self.assertIs(app.server_proc, process)
+
+    def test_stop_server_reaps_process_after_force_kill(self):
+        class Process:
+            pid = 4321
+
+            def __init__(self):
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if timeout == 6:
+                    raise app.subprocess.TimeoutExpired("llama-server", timeout)
+                return -9
+
+        process = Process()
+        app.server_proc = process
+        app.server_model_key = "model-key"
+        with patch.object(app.os, "killpg") as killpg:
+            result = app.stop_server()
+
+        self.assertEqual(result, "Server force-stopped.")
+        self.assertEqual(process.wait_calls, [6, None])
+        self.assertEqual(
+            [call.args[1] for call in killpg.call_args_list],
+            [app.signal.SIGTERM, app.signal.SIGKILL],
+        )
+        self.assertIsNone(app.server_proc)
+        self.assertIsNone(app.server_model_key)
+
+    def test_stop_server_reaps_process_that_already_exited(self):
+        class Process:
+            pid = 4322
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+        process = Process()
+        app.server_proc = process
+        with patch.object(app.os, "killpg") as killpg, patch.object(process, "wait", wraps=process.wait) as wait:
+            result = app.stop_server()
+
+        self.assertEqual(result, "Server was already stopped.")
+        wait.assert_called_once_with()
+        killpg.assert_not_called()
+        self.assertIsNone(app.server_proc)
 
     def test_start_server_reports_early_process_exit(self):
         class Process:
