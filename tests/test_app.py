@@ -296,6 +296,13 @@ class SourceInstallationScanTests(unittest.TestCase):
         self.assertEqual(app.cfg["binary_dir"], "/custom")
         self.assertEqual(app.cfg["library_dirs"], ["/custom/lib"])
 
+    def test_forced_setup_does_not_run_automatic_scan(self):
+        app.cfg = {"setup_complete": True}
+        with patch.object(app, "heading"), patch.object(app, "menu", return_value="0"), \
+             patch.object(app, "scan_source_installation") as scan:
+            app.setup_wizard(force=True)
+        scan.assert_not_called()
+
 
 class SetupWizardTests(unittest.TestCase):
     def test_escape_cancels_setup_without_selecting_source_build(self):
