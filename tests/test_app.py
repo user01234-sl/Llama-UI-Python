@@ -165,8 +165,6 @@ class InputHandlingTests(unittest.TestCase):
         chooser.assert_called_once_with("Example", ["First", "Second"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 
@@ -379,3 +377,7 @@ class ServerStartupTests(unittest.TestCase):
         self.assertIn("exited with code 2", result)
         self.assertIsNone(app.server_proc)
         self.assertIsNone(app.server_model_key)
+
+
+if __name__ == "__main__":
+    unittest.main()
