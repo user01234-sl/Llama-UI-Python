@@ -479,12 +479,18 @@ def setup_wizard(force: bool = False) -> None:
         console.print("[green]Using the command from your Termux PATH.[/green]")
     else:
         cfg["install_type"] = "source"
-        console.print("[cyan]Scanning your home and Termux directories for llama.cpp...[/cyan]")
-        scan = apply_source_scan()
+        if not force:
+            console.print("[cyan]Scanning your home and Termux directories for llama.cpp...[/cyan]")
+            scan = apply_source_scan()
+        else:
+            # Re-running the setup wizard is not an implicit rescan. The
+            # dedicated Settings action is the only way to repeat discovery.
+            scan = {"server_binary": "", "binary_dir": "", "library_dirs": []}
+
         if scan["server_binary"]:
             console.print(f"[green]Found server:[/green] {scan['server_binary']}")
         else:
-            console.print("[yellow]No llama-server binary found automatically.[/yellow]")
+            console.print("[yellow]No llama-server binary found automatically.[/yellow]" if not force else "[dim]Automatic scanning skipped.[/dim]")
             default_dir = str(Path.home() / "llama.cpp" / "build" / "bin")
             binary_dir = Prompt.ask(
                 "Directory containing the compiled llama-server binary",
@@ -518,6 +524,7 @@ def setup_wizard(force: bool = False) -> None:
                 str(Path(item.strip()).expanduser())
                 for item in libs.split(",") if item.strip()
             ]
+
 
     cfg["model_dir"] = str(Path(Prompt.ask(
         "Folder for GGUF models", default=cfg["model_dir"]
@@ -1509,13 +1516,13 @@ def settings_menu() -> None:
                 pause()
                 continue
             runtime = model_runtime_settings()
-            if choice == "2":
+            if choice == "3":
                 console.print("Enter llama-server flags only. Llama-UI adds the model, host and port.")
                 flags = Prompt.ask("Startup flags", default=str(runtime["startup_flags"]))
                 save_model_runtime_settings({"startup_flags": flags})
                 console.print(f"[green]Startup flags saved for {model.name}.[/green]")
                 pause()
-            elif choice == "3":
+            elif choice == "4":
                 host = Prompt.ask("Host", default=str(runtime["host"]))
                 try:
                     port = ask_validated("Port", runtime["port"], int,
@@ -1526,7 +1533,7 @@ def settings_menu() -> None:
                 except ValueError as exc:
                     console.print(f"[red]Invalid port: {exc}[/red]")
                 pause()
-            elif choice == "4":
+            elif choice == "5":
                 params = generation_settings()
                 updated = {}
                 for key, typ in (("temperature", float), ("top_p", float),
@@ -1547,7 +1554,7 @@ def settings_menu() -> None:
                 save_generation_settings(updated)
                 console.print(f"[green]Generation parameters saved for {model.name}.[/green]")
                 pause()
-            elif choice == "5":
+            elif choice == "6":
                 try:
                     timeout = ask_validated("Request timeout in seconds", runtime["timeout"], int,
                                              lambda value: value >= 10,
