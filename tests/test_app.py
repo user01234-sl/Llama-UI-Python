@@ -4,7 +4,13 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from llama_ui import app
+from llama_ui import __version__, app
+
+
+class VersionConsistencyTests(unittest.TestCase):
+    def test_package_and_application_versions_match(self):
+        self.assertEqual(__version__, "0.8.1")
+        self.assertEqual(app.VERSION, __version__)
 
 
 class ThinkTagParserTests(unittest.TestCase):
